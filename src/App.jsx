@@ -331,7 +331,7 @@ function lessonStartDate(student, lesson) {
   return time ? setTimeOnDate(base, time) : base;
 }
 
-function buildScheduleSlots(slots, count, from, durationMinutes = 45) {
+function buildScheduleSlots(slots, count, from, durationMinutes = 45, skippedPositions) {
   const cleanSlots = normalizeSlots(slots);
   const cursor = new Date(from);
   const dates = [];
@@ -344,21 +344,24 @@ function buildScheduleSlots(slots, count, from, durationMinutes = 45) {
     date: setTimeOnDate(nextWeekday(slot.day, cursor), slot.time),
   }));
 
-  for (let i = 0; i < lessonCount; i++) {
+  while (dates.length < lessonCount) {
     nextOccurrences.sort((a,b) => a.date - b.date || a.slotIndex - b.slotIndex);
     const next = nextOccurrences[0];
+    const skipped = skippedPositions?.size && skippedPositions.has(calendarDayKey(next.date)+"|"+calendarTime(next.date));
+    const date = next.date.toISOString();
+    next.date.setDate(next.date.getDate() + 7);
+    if (skipped) continue;
     dates.push({
       id: uid(),
       packageId,
       packageLessonCount: lessonCount,
-      date: new Date(next.date).toISOString(),
+      date,
       day: next.slot.day,
       time: next.slot.time,
       durationMinutes: duration,
       status: "upcoming",
       note: "",
     });
-    next.date.setDate(next.date.getDate() + 7);
   }
   return dates;
 }
@@ -16952,8 +16955,29 @@ export default function App() {
     const last=[...(student.schedule||[])].sort((a,b)=>new Date(b.date)-new Date(a.date))[0];
     let from=last?new Date(new Date(last.date).getTime()+86400000):new Date();
     if(student.program_effective_on){if(!isValidLocalDateInput(student.program_effective_on))return false;const effective=new Date(student.program_effective_on+"T00:00:00+03:00");if(from<effective)from=effective;}
-    const lessons=buildScheduleSlots(getStudentSlots(student),Number(selectedLessonCount),from,getLessonDuration(student));
-    const params={p_student_id:student.id,p_branch_id:currentBranch.id,p_expected_record_version:student.record_version,
+    const branchId=currentBranch.id;
+    let skippedPositions;
+    if ((student.schedule||[]).some(lesson=>lesson.calendarMove?.kind==="single_lesson_shift_v1")) {
+      const generation=protectedDataLoadGenerationRef.current;
+      const actor=periodLoadContextRef.current.actorUserId;
+      const {data,error}=await timedSingleLessonRequest(()=>supabase.rpc("read_student_period_load_move_origins",{
+        p_student_id:student.id,p_branch_id:branchId,p_expected_record_version:student.record_version,
+      }));
+      if (generation!==protectedDataLoadGenerationRef.current || actor!==periodLoadContextRef.current.actorUserId
+        || branchId!==periodLoadContextRef.current.branchId) return false;
+      if (error || data?.studentId!==student.id || data.branchId!==branchId || data.expectedRecordVersion!==student.record_version
+        || !Array.isArray(data.positions) || !data.positions.every(position=>typeof position==="string"
+          && /^\d{4}-\d{2}-\d{2}\|([01]\d|2[0-3]):[0-5]\d$/.test(position) && isValidLocalDateInput(position.slice(0,10)))) {
+        const message=error?.code==="PGRST202" ? "V317 Supabase kurulumu gerekli. Paket yüklenmedi."
+          : error?.code==="40001" ? "Öğrenci kaydı değişti. Paketi yüklemek için güncel öğrenci kaydını açın."
+          : "Taşınan dersin önceki saati doğrulanamadı. Paket yüklenmedi.";
+        pop(message,9000);
+        return false;
+      }
+      skippedPositions=new Set(data.positions);
+    }
+    const lessons=buildScheduleSlots(getStudentSlots(student),Number(selectedLessonCount),from,getLessonDuration(student),skippedPositions);
+    const params={p_student_id:student.id,p_branch_id:branchId,p_expected_record_version:student.record_version,
       p_total_count:Number(selectedLessonCount),p_period_count:getPreferredPackageLessonCount(student),
       p_planned_lessons:lessons.map(l=>({date:l.date,day:l.day,time:l.time,durationMinutes:l.durationMinutes}))};
     return booking.start({kind:'load',student:{...student,frozen:false,left_at:null,schedule:[...student.schedule,...lessons]},lessons,expectedVersion:student.record_version,params});
