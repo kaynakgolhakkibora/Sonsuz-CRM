@@ -7838,6 +7838,7 @@ function calendarClosureStyle(kind) {
   return {background:kind==='weekly'?'repeating-linear-gradient(135deg,#e5e7eb 0px,#e5e7eb 5px,#d1d5db 5px,#d1d5db 7px)':'repeating-linear-gradient(135deg,#ccfbf1 0px,#ccfbf1 5px,#99f6e4 5px,#99f6e4 7px)',color,border:'1px solid '+color};
 }
 function useCalendarClosures(scope,teacher,week,mode,enabled=true,sourceKey='',watch=true) {
+  const displayRefreshMs=60000;
   const key=JSON.stringify([scope?.actorUserId,scope?.branchId,scope?.generation,teacher?.id,week,mode,enabled,sourceKey]);
   const current=useRef(key);current.current=key;
   const watching=useRef(watch);watching.current=watch;
@@ -7868,8 +7869,16 @@ function useCalendarClosures(scope,teacher,week,mode,enabled=true,sourceKey='',w
     inFlight.current=request;return request.promise;
   };
   // Reopening may reuse this mounted scope's recent display only; exports always verify again.
-  const ensureFresh=()=>lastRead.current?.key===key && Date.now()-lastRead.current.at<60000 && Date.now()>=lastRead.current.at
-    ?Promise.resolve(lastRead.current.data):refresh();
+  const recentDisplay=()=>{
+    const read=lastRead.current;
+    if(read?.key!==key)return null;
+    const age=Date.now()-read.at;
+    return age>=0 && age<displayRefreshMs?read.data:null;
+  };
+  const ensureFresh=()=>{
+    const data=recentDisplay();
+    return data?Promise.resolve(data):refresh();
+  };
   const verify=async()=>{
     const previous=inFlight.current;
     if(previous?.key===key)await previous.promise;
@@ -7918,11 +7927,26 @@ function useCalendarClosures(scope,teacher,week,mode,enabled=true,sourceKey='',w
       if(stored && stored.branchId===scope?.branchId && stored.teacherId===teacher?.id) {pending.current=stored;setUncertain(true);inspect(stored).catch(()=>{});}
     }catch {setMessage('Önceki saat işlemi doğrulanamadı.');setUncertain(true);}
     lastRead.current=null;inFlight.current=null;refresh();
-    const focus=()=>{if(watching.current && !writing.current)refresh();},timer=window.setInterval(focus,60000);
+    const canRefreshDisplay=()=>enabled && isCurrent() && watching.current && !writing.current && !document.hidden;
+    const poll=()=>{if(canRefreshDisplay())refresh();};
+    let timer=window.setInterval(poll,displayRefreshMs);
+    const resumeDisplay=()=>{
+      if(!canRefreshDisplay() || recentDisplay()?.verified || inFlight.current?.key===key)return;
+      refresh();
+      // Start the next minute from this read so returning just before a tick does not read twice.
+      window.clearInterval(timer);
+      timer=window.setInterval(poll,displayRefreshMs);
+    };
     const changed=()=>{if(!writing.current)refresh({invalidate:true});};
-    window.addEventListener('focus',focus);window.addEventListener('online',focus);window.addEventListener('crm-share-closures-changed',changed);
+    window.addEventListener('focus',resumeDisplay);window.addEventListener('online',resumeDisplay);document.addEventListener('visibilitychange',resumeDisplay);
+    window.addEventListener('crm-share-closures-changed',changed);
     const offline=()=>{sequence.current++;inFlight.current=null;lastRead.current=null;if(isCurrent())setResult({key,status:'error'});};window.addEventListener('offline',offline);
-    return ()=>{mounted.current=false;sequence.current++;inFlight.current=null;lastRead.current=null;window.clearInterval(timer);window.removeEventListener('focus',focus);window.removeEventListener('online',focus);window.removeEventListener('crm-share-closures-changed',changed);window.removeEventListener('offline',offline);};
+    return ()=>{
+      mounted.current=false;sequence.current++;inFlight.current=null;lastRead.current=null;
+      window.clearInterval(timer);
+      window.removeEventListener('focus',resumeDisplay);window.removeEventListener('online',resumeDisplay);document.removeEventListener('visibilitychange',resumeDisplay);
+      window.removeEventListener('crm-share-closures-changed',changed);window.removeEventListener('offline',offline);
+    };
   },[key]);
   const data=result?.key===key && ['ready','loading'].includes(result.status)?result.data:null;
   return {data,status:result?.key===key?result.status:'loading',busy,uncertain,message,refresh,ensureFresh,verify,change,resume:()=>pending.current?execute(pending.current,true):refresh()};
