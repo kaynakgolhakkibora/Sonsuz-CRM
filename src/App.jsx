@@ -1,4 +1,4 @@
-import { useState, useEffect, useEffectEvent, useRef, useId, useLayoutEffect } from "react";
+import { useState, useEffect, useEffectEvent, useRef, useId, useLayoutEffect, useMemo } from "react";
 import { createClient } from "@supabase/supabase-js";
 import { createPortal } from "react-dom";
 
@@ -5892,7 +5892,200 @@ function StudentTelafiList({ student, records, groups, currentQuota, onSelect })
   </div>;
 }
 
-function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={} }) {
+const LESSON_CREDIT_DURATIONS = [30, 45, 60, 90];
+
+function isLessonCreditLesson(lesson) {
+  return lesson?.lesson_purpose === "lesson_credit";
+}
+
+function lessonCreditDefaultExpiry(reference = new Date()) {
+  const { year, month, day } = datePickerParts(turkeyDateKey(reference));
+  const nextYear = year + 1;
+  const lastDayOfMonth = new Date(Date.UTC(nextYear, month, 0)).getUTCDate();
+  return datePickerKey(nextYear, month, Math.min(day, lastDayOfMonth));
+}
+
+function lessonCreditDayLabel(value, withWeekday = false) {
+  return calendarDateLabel(value, {
+    day:"numeric", month:"long", year:"numeric", ...(withWeekday ? { weekday:"long" } : {}),
+  });
+}
+
+function msgLessonCreditGrant(student, grant) {
+  return `Merhaba, ${student.name.trim()} için ${lessonCreditDayLabel(grant.expires_on)} tarihine kadar kullanabileceğiniz ${grant.quantity} ders hakkı tanımladık. Derslerde görüşmek üzere :)\n\nBodrum Sonsuz Sanat`;
+}
+
+function msgLessonCreditPlan(student, lesson) {
+  const instrument = lesson.instrument.trim().toLocaleLowerCase("tr-TR");
+  return `Merhaba, ${student.name.trim()} için ${instrument} dersimizi ${lessonCreditDayLabel(lesson.starts_at, true)} saat ${calendarTime(lesson.starts_at)}’te planladık. Görüşmek üzere :)`;
+}
+
+function StudentLessonCreditSection({ model }) {
+  const [open, setOpen] = useState(false);
+  const contentId = useId();
+  if (!model) return null;
+
+  const today = turkeyDateKey();
+  const { grants, lessons, readState, readError, error, busy, retryable, canWrite } = model;
+  const canAssign = canWrite && model.canAssign !== false;
+  const actionsBlocked = busy || retryable;
+  const visibleGrants = [...(grants || [])].sort((a,b) =>
+    Number(a.expires_on < today) - Number(b.expires_on < today) || a.expires_on.localeCompare(b.expires_on));
+  const visibleLessons = [...(lessons || [])].sort((a,b) => new Date(b.starts_at) - new Date(a.starts_at));
+
+  return <section style={{ margin:"12px 0", padding:14, border:"1px solid #ddd6fe", borderRadius:14, background:"#faf5ff", textAlign:"left" }}>
+    <button type="button" aria-expanded={open} aria-controls={open ? contentId : undefined}
+      onClick={() => { if (!open && readState !== "loading") model.onLoad(); setOpen(!open); }}
+      style={{ width:"100%", display:"flex", justifyContent:"space-between", gap:12, padding:0, border:0, color:"#6d28d9", background:"transparent", fontFamily:"inherit", fontSize:13, fontWeight:700, cursor:"pointer" }}>
+      Ders Hakkı <span aria-hidden="true">{open ? "▲" : "▼"}</span>
+    </button>
+    {open ? <div id={contentId} style={{ marginTop:12 }}>
+      {readState === "loading" ? <p role="status" style={{ fontSize:13, color:"#64748b" }}>Ders hakları yükleniyor…</p> : null}
+      {readState === "error" ? <>
+        <p role="alert" style={{ fontSize:13, color:"#b91c1c" }}>{readError || "Ders hakları alınamadı."}</p>
+        <Btn bg="#6d28d9" outline onClick={model.onLoad}>Tekrar Yükle</Btn>
+      </> : null}
+      {readState === "ready" ? <>
+        {canAssign ? <Btn bg="#6d28d9" disabled={actionsBlocked} onClick={model.onGrant}>Hak Tanımla</Btn> : null}
+        {visibleGrants.length === 0 ? <p style={{ fontSize:13, color:"#64748b" }}>Tanımlanmış ders hakkı yok.</p> : null}
+        {visibleGrants.map(grant => {
+          const expired = grant.expires_on < today;
+          return <div key={grant.id} style={{ borderTop:"1px solid #e9ddf4", padding:"12px 0 5px" }}>
+            <strong style={{ color:"#312e41", fontSize:14 }}>{grant.quantity} ders hakkı</strong>
+            <p style={{ fontSize:12, color:"#5a5264", margin:"4px 0" }}>Son kullanım {lessonCreditDayLabel(grant.expires_on)}</p>
+            <p style={{ fontSize:12, color:expired ? "#9f1239" : "#5a5264", margin:"4px 0 8px", lineHeight:1.5 }}>
+              {expired ? "Süresi doldu" : `${grant.available} kullanılabilir`} · {grant.planned} planlandı · {grant.used} kullanıldı
+            </p>
+            {canAssign && !expired && grant.available > 0 ? <Btn bg="#6d28d9" outline disabled={actionsBlocked} onClick={() => model.onPlan(grant)}>Ders Planla</Btn> : null}
+          </div>;
+        })}
+      </> : null}
+      {retryable ? <>
+        <p role="alert" style={{ fontSize:13, color:"#92400e" }}>{error || "Bekleyen işlemin sonucunu kontrol edin."}</p>
+        <Btn bg="#92400e" outline disabled={busy || !canWrite} onClick={model.onRetry}>İşlemi Yeniden Kontrol Et</Btn>
+      </> : null}
+      {visibleLessons.length ? <div style={{ borderTop:"1px solid #e9ddf4", marginTop:8, paddingTop:10 }}>
+        <h3 style={{ margin:"0 0 6px", color:"#312e41", fontSize:14 }}>Randevular</h3>
+        <ul style={{ padding:0, margin:0, listStyle:"none" }}>
+          {visibleLessons.map(lesson => <li key={lesson.id} style={{ display:"flex", alignItems:"center", flexWrap:"wrap", gap:8, justifyContent:"space-between", padding:"6px 0" }}>
+            <div style={{ flex:"1 1 150px", minWidth:0, overflowWrap:"anywhere", fontSize:12, lineHeight:1.5, color:"#5a5264" }}>
+              <strong style={{ color:"#312e41" }}>{lessonCreditDayLabel(lesson.starts_at)} · {calendarTime(lesson.starts_at)}</strong><br />
+              {lesson.teacher_name} · {singleLessonStatusLabel(lesson.lesson_status)}
+            </div>
+            {lesson.lesson_status === "planned" && canWrite ? <button type="button" disabled={actionsBlocked} onClick={() => model.onResult(lesson)}
+              style={{ border:"1px solid #ddd6fe", borderRadius:9, padding:"7px 10px", background:"#fff", color:"#5b21b6", fontFamily:"inherit", fontSize:12, fontWeight:750 }}>İşlem</button> : null}
+          </li>)}
+        </ul>
+      </div> : null}
+    </div> : null}
+  </section>;
+}
+
+function StudentLessonCreditSheet({ sheet, teachers, model, onClose, onSave }) {
+  const { kind, student, grant, lesson } = sheet;
+  const teacherOptions = teachers.filter(teacher => teacher.id && teacher.active);
+  const [quantity, setQuantity] = useState("1");
+  const [expiry, setExpiry] = useState(lessonCreditDefaultExpiry);
+  const [teacherId, setTeacherId] = useState(() => teacherOptions.find(teacher => teacher.id === (student.teacher_id || student.teacherId))?.id || "");
+  const [day, setDay] = useState("");
+  const [time, setTime] = useState("");
+  const [duration, setDuration] = useState(() => {
+    const current = getLessonDuration(student);
+    return LESSON_CREDIT_DURATIONS.includes(current) ? current : 45;
+  });
+  const [outcome, setOutcome] = useState("");
+  const [validationError, setValidationError] = useState("");
+  const id = useId(), today = turkeyDateKey();
+  const { busy, retryable, canWrite, error } = model;
+  const disabled = busy || retryable || !canWrite;
+  const assignDisabled = disabled || model.canAssign === false;
+  const planned = lesson?.lesson_status === "planned";
+  const scheduledDay = calendarDayKey(lesson?.starts_at);
+  const canRecordAttendance = !!scheduledDay && scheduledDay <= today;
+  const close = () => { if (!busy) onClose(); };
+
+  function submit() {
+    if (disabled || (kind !== "result" && assignDisabled)) return;
+    if (kind === "grant") {
+      const count = Number(quantity);
+      if (!Number.isInteger(count) || count < 1 || count > 2147483647) return setValidationError("Geçerli bir ders adedi yazın.");
+      if (!datePickerParts(expiry) || expiry < today) return setValidationError("Bugün veya sonrası için bir son kullanım tarihi seçin.");
+      onSave(kind, { student_id:student.id, quantity:count, expires_on:expiry });
+      return;
+    }
+    if (kind === "plan") {
+      const starts = calendarWallDate(day, time);
+      if (!teacherOptions.some(teacher => teacher.id === teacherId)) return setValidationError("Aktif bir öğretmen seçin.");
+      if (!datePickerParts(day) || !TIMES.includes(time) || !Number.isFinite(starts.getTime()) || starts.getTime() <= Date.now()) return setValidationError("İleri bir tarih ve saat seçin.");
+      if (!grant || day > grant.expires_on) return setValidationError("Ders tarihi son kullanım tarihini geçemez.");
+      if (!LESSON_CREDIT_DURATIONS.includes(duration)) return setValidationError("Ders süresini seçin.");
+      onSave(kind, { student_id:student.id, grant_id:grant.id, teacher_id:teacherId, starts_at:starts.toISOString(), duration_minutes:duration });
+      return;
+    }
+    if (!planned || !["completed","no_show","cancelled"].includes(outcome) || (outcome !== "cancelled" && !canRecordAttendance)) return setValidationError("Geçerli bir sonuç seçin.");
+    onSave(kind, { student_id:student.id, lesson_id:lesson.id, expected_version:lesson.record_version, status:outcome });
+  }
+
+  const change = setter => event => { setter(event.target.value); setValidationError(""); };
+  const title = { grant:"Ders Hakkı Tanımla", plan:"Ders Planla", result:"Ders Hakkı İşlemi" }[kind];
+  const saveLabel = { grant:"Hakkı Kaydet", plan:"Randevuyu Kaydet", result:"Sonucu Kaydet" }[kind];
+  return <Sheet title={title} subtitle={student.name} onClose={close}>
+    {kind === "grant" ? <>
+      <label htmlFor={id+"-quantity"} style={LBL}>Ders adedi</label>
+      <input id={id+"-quantity"} style={INP} type="number" inputMode="numeric" min={1} max={2147483647} step={1} value={quantity} onChange={change(setQuantity)} disabled={assignDisabled} />
+      <label htmlFor={id+"-expiry"} style={LBL}>Son kullanım tarihi</label>
+      <DatePickerField id={id+"-expiry"} dateLabel="Son kullanım tarihi" style={INP} value={expiry} min={today} onChange={change(setExpiry)} disabled={assignDisabled} />
+    </> : null}
+    {kind === "plan" ? <>
+      <p style={{ margin:0, fontSize:13, color:"#5a5264" }}>Son kullanım {lessonCreditDayLabel(grant?.expires_on)}</p>
+      <label htmlFor={id+"-teacher"} style={LBL}>Öğretmen</label>
+      <select id={id+"-teacher"} style={INP} value={teacherId} onChange={change(setTeacherId)} disabled={assignDisabled}>
+        <option value="">Öğretmen seçin</option>
+        {teacherOptions.map(teacher => <option key={teacher.id} value={teacher.id}>{teacher.name}</option>)}
+      </select>
+      <label htmlFor={id+"-day"} style={LBL}>Ders Tarihi</label>
+      <DatePickerField id={id+"-day"} dateLabel="Ders Tarihi" style={INP} value={day} min={today} max={grant?.expires_on} onChange={change(setDay)} disabled={assignDisabled} />
+      <div style={{ display:"grid", gridTemplateColumns:"repeat(2, minmax(0, 1fr))", gap:10 }}>
+        <div>
+          <label htmlFor={id+"-time"} style={LBL}>Saat</label>
+          <select id={id+"-time"} style={INP} value={time} onChange={change(setTime)} disabled={assignDisabled}>
+            <option value="">Saat seçin</option>
+            {TIMES.map(slot => <option key={slot} value={slot}>{slot}</option>)}
+          </select>
+        </div>
+        <div>
+          <label htmlFor={id+"-duration"} style={LBL}>Ders Süresi</label>
+          <select id={id+"-duration"} style={INP} value={duration} onChange={event => { setDuration(Number(event.target.value)); setValidationError(""); }} disabled={assignDisabled}>
+            {LESSON_CREDIT_DURATIONS.map(minutes => <option key={minutes} value={minutes}>{minutes} dakika</option>)}
+          </select>
+        </div>
+      </div>
+    </> : null}
+    {kind === "result" ? <>
+      <p style={{ margin:"0 0 4px", color:"#312e41", fontSize:14, fontWeight:750 }}>{lessonCreditDayLabel(lesson?.starts_at, true)} · {calendarTime(lesson?.starts_at)}</p>
+      <p style={{ margin:"0 0 12px", color:"#5a5264", fontSize:13 }}>{lesson?.teacher_name} · {lesson?.instrument} · {singleLessonStatusLabel(lesson?.lesson_status)}</p>
+      {planned ? <>
+        <div role="group" aria-label="Ders sonucu" style={{ display:"flex", flexWrap:"wrap", gap:8 }}>
+          {["completed","no_show","cancelled"].map(status => <button key={status} type="button" aria-pressed={outcome === status}
+            disabled={disabled || (status !== "cancelled" && !canRecordAttendance)}
+            onClick={() => { setOutcome(status); setValidationError(""); }}
+            style={{ flex:"1 1 76px", padding:"10px 8px", background:outcome === status ? "#6d28d9" : "#faf5ff", color:outcome === status ? "#fff" : "#5b21b6", fontFamily:"inherit", fontWeight:750, border:"1px solid #ddd6fe", borderRadius:10 }}>
+            {singleLessonStatusLabel(status)}
+          </button>)}
+        </div>
+        {outcome ? <p style={{ fontSize:13, color:"#5a5264" }}>{outcome === "cancelled" ? "Hak, son kullanım tarihi geçmediyse bakiyeye geri döner." : "Bir ders hakkı kullanılmış sayılır."}</p> : null}
+      </> : null}
+    </> : null}
+    {validationError || error ? <p role="alert" style={{ fontSize:13, color:"#b91c1c" }}>{validationError || error}</p> : null}
+    <div style={{ marginTop:14 }}>
+      {retryable ? <Btn bg="#92400e" outline disabled={busy || !canWrite} onClick={model.onRetry}>İşlemi Yeniden Kontrol Et</Btn> : null}
+      {kind !== "result" || planned ? <Btn bg="#6d28d9" disabled={kind === "result" ? disabled || !outcome : assignDisabled} onClick={submit}>{busy ? "Doğrulanıyor…" : saveLabel}</Btn> : null}
+      <Btn bg="#111" outline disabled={busy} onClick={close}>Kapat</Btn>
+    </div>
+  </Sheet>;
+}
+
+function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={} }) {
   const [tab, setTab] = useState(initialTab);
   const [telafiSel, setTelafiSel] = useState(null);
   const [shiftSel, setShiftSel] = useState(null);
@@ -6005,6 +6198,7 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
           <MiniMetric label="Ödev Yapma" value={scoreLabel(homeworkStats?.score)} tone={!homeworkStats?"neutral":homeworkStats.score>=8?"good":homeworkStats.score>=5?"warn":"danger"} />
           <MiniMetric label="Ödeme Alışkanlığı" value={scoreLabel(payStats?.score)} tone={payStats?.avgDelay>0?"warn":"info"} />
         </div>
+        <StudentLessonCreditSection key={student.id} model={lessonCreditModel} />
         {np ? (
           <div style={SECTION}>
             <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
@@ -8394,7 +8588,7 @@ function WeekCal({ students, singleLessons=[], offset, setOffset, onStudentClick
               const compact = item.durationMinutes===30;
               const compactSpecialLessonLine = compact && (item.singleLesson || item.extraLesson)
                 ? item.singleLesson
-                  ? item.time+" · "+(isTrialSingleLesson(item.singleLesson)?"Deneme":"Tek Ders")+" · "+(item.singleLesson.lesson_mode==="online"?"Online":"Fiziki")
+                  ? item.time+" · "+(isTrialSingleLesson(item.singleLesson)?"Deneme":singleLessonTypeLabel(item.singleLesson))+" · "+(item.singleLesson.lesson_mode==="online"?"Online":"Fiziki")
                   : item.time+" · Ek Ders · "+ekDersTypeLabel(item.extraLesson.type)
                 : "";
               return <button key={item.key} className={"week-calendar-v66-event"+(compact?" week-calendar-v66-event-compact":"")} onClick={()=>item.singleLesson?onSingleLessonClick(item.singleLesson):item.extraLesson?onExtraLessonClick(item.student,item.extraLesson):onStudentClick(item.student)} style={{ flex:1, background:colors.background, borderLeftColor:colors.border, opacity:colors.opacity }} aria-label={displayName+" · "+item.time+(item.subtitle?" · "+item.subtitle:"")}>
@@ -9405,7 +9599,18 @@ function YeniÖğrenciİletişimSheet({ student, onClose, onMessage }) {
   </Sheet>;
 }
 
-function BugünDersleri({ students, onWA, onWATelafi, onReminderToggle, onStudentClick, onTelafiClick, onLessonAction, onTelafiAction }) {
+function todayLessonCreditRows(lessons,students,now) {
+  const today = calendarDayKey(now);
+  const studentsById = new Map(students.map(student=>[student.id,student]));
+  return lessons.flatMap(lesson=>{
+    const student = studentsById.get(lesson.student_id);
+    return student && student.branch_id === lesson.branch_id && isLessonCreditLesson(lesson) && !lesson.deleted_at
+      && lesson.lesson_status === "planned" && calendarDayKey(lesson.starts_at) === today
+      ? [{ kind:"credit",student,lesson,time:calendarTime(lesson.starts_at) }] : [];
+  });
+}
+
+function BugünDersleri({ students, creditStudents=students, creditLessons=[], now, onCreditAction, onCreditReminder, onWA, onWATelafi, onReminderToggle, onStudentClick, onTelafiClick, onLessonAction, onTelafiAction }) {
   const todayLessons = [];
   students.forEach(s => {
     if (s.frozen || isStudentLeft(s)) return;
@@ -9419,12 +9624,23 @@ function BugünDersleri({ students, onWA, onWATelafi, onReminderToggle, onStuden
       }
     });
   });
+  todayLessons.push(...todayLessonCreditRows(creditLessons,creditStudents,now));
   todayLessons.sort((a,b) => a.time.localeCompare(b.time) || a.student.name.localeCompare(b.student.name,"tr"));
   if (todayLessons.length === 0) return null;
   const overdueStudentIds = new Set(paymentNoticeRows(students).filter(row => !row.today).map(row => row.student.id));
   return (
     <AçılırBugünBölümü title={`Bugünün Dersleri (${todayLessons.length})`} color="#0369a1" style={{ background:"#f0f9ff", border:"1.5px solid #bae6fd", borderRadius:14, padding:"12px 16px", marginBottom:14 }}>
       {todayLessons.map(({kind, student, lesson, record, time}) => {
+        if (kind === "credit") return <div key={"credit-"+lesson.id} style={{ display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"center",gap:8,padding:"8px 0",borderBottom:"1px solid #e0f2fe" }}>
+          <button type="button" onClick={()=>onStudentClick(student)} style={{ padding:0,border:0,background:"transparent",fontFamily:"inherit",textAlign:"left",minWidth:0,overflowWrap:"anywhere",cursor:"pointer" }}>
+            <strong style={{ display:"block",fontSize:14,color:"#111" }}>{student.name}</strong>
+            <span style={{ display:"block",fontSize:12,color:"#0369a1",marginTop:2 }}>{time} · {lesson.instrument} · Ders Hakkı</span>
+          </button>
+          <div style={{ display:"flex",flexWrap:"wrap",gap:6,marginLeft:"auto" }}>
+            <button type="button" onClick={()=>onCreditAction(student,lesson)} style={{ background:"#111",color:"#fff",border:0,borderRadius:10,padding:"8px 12px",fontSize:13,fontWeight:800,cursor:"pointer" }}>İşlem</button>
+            <button type="button" onClick={()=>onCreditReminder(student,lesson)} style={{ background:"#15803d",color:"#fff",border:0,borderRadius:10,padding:"7px 12px",fontSize:13,fontWeight:700,cursor:"pointer" }}>Hatırlat</button>
+          </div>
+        </div>;
         const reminderRef = kind === "telafi" ? telafiReminderRef(record) : (lesson.id || dateKey(lesson.date));
         const sent = lessonReminderSentInfo(student, { id:reminderRef });
         const occurrenceDate = kind === "telafi" ? telafiPlannedAt(record) : lesson.date;
@@ -10824,7 +11040,7 @@ function TrialAppointmentSheet({ lesson, onVerify, onClose }) {
 }
 
 function singleLessonTypeLabel(lesson) {
-  return isTrialSingleLesson(lesson) ? "Deneme Dersi" : "Tek Ders";
+  return isLessonCreditLesson(lesson) ? "Ders Hakkı" : isTrialSingleLesson(lesson) ? "Deneme Dersi" : "Tek Ders";
 }
 
 function singleLessonStatusLabel(status) {
@@ -11234,6 +11450,300 @@ function SingleLessonsPanel({ lessons, loading, onEdit, onStatus, onPayment, onD
   );
 }
 
+
+const EMPTY_LESSON_CREDIT_STATE = { readState:"idle", grants:[], readError:"" };
+
+function lessonCreditErrorText(error) {
+  if (bookingKnownRejection(error)) return "Bu ders saati dolu veya kapalı. Başka bir saat seçin.";
+  const code = String(error?.message || "");
+  if (error?.code === "PGRST202") return "Ders Hakkı için v320 Supabase kurulumu gerekli.";
+  if (error?.code === "42501" || code.includes("AUTHORIZED")) return "Bu öğrenci için Ders Hakkı işlemi yapma yetkiniz doğrulanamadı.";
+  if (/CAPACITY|NO_AVAILABLE|EXHAUST|INSUFFICIENT|BALANCE|UNAVAILABLE/.test(code)) return "Bu haktan kullanılabilir ders kalmadı. Bakiyeyi yenileyin.";
+  if (code === "LESSON_CREDIT_RESULT_TOO_EARLY") return "Yapıldı veya Gelmedi sonucu ders günü kaydedilebilir.";
+  if (/EXPIR|START|DATE/.test(code)) return "Ders tarihi veya son kullanım tarihi geçerli değil.";
+  if (/STALE|VERSION|STATUS|RESOLVED/.test(code)) return "Dersin kaydı değişmiş. Güncel kaydı açıp tekrar kontrol edin.";
+  if (/STUDENT|TEACHER/.test(code)) return "Öğrenci veya öğretmen bu işlem için doğrulanamadı.";
+  return "Ders Hakkı işlemi kaydedilemedi. Seçtiğiniz bilgileri kontrol edin.";
+}
+
+function lessonCreditReceiptMatches(receipt, request) {
+  if (!receipt || receipt.operation_id !== request.operationId || receipt.branch_id !== request.branchId
+    || receipt.student_id !== request.input.student_id || receipt.action !== request.action) return false;
+  const { grant, lesson } = receipt;
+  if (request.action === "grant") {
+    return !!grant?.id && grant.student_id === request.input.student_id && grant.branch_id === request.branchId
+      && grant.quantity === request.input.quantity && grant.expires_on === request.input.expires_on;
+  }
+  if (!isLessonCreditLesson(lesson) || lesson.student_id !== request.input.student_id || lesson.branch_id !== request.branchId
+    || !Number.isInteger(lesson.record_version)) return false;
+  if (request.action === "plan") {
+    return lesson.lesson_credit_grant_id === request.input.grant_id && lesson.teacher_id === request.input.teacher_id
+      && new Date(lesson.starts_at).getTime() === new Date(request.input.starts_at).getTime()
+      && lesson.duration_minutes === request.input.duration_minutes && lesson.lesson_status === "planned";
+  }
+  return lesson.id === request.input.lesson_id && lesson.lesson_status === request.input.status
+    && lesson.record_version > request.input.expected_version;
+}
+
+function lessonCreditMessageText(prompt, student = prompt.student) {
+  if (prompt.kind === "grant") return msgLessonCreditGrant(student,prompt.grant);
+  if (prompt.kind === "plan") return msgLessonCreditPlan(student,prompt.lesson);
+  return "Merhaba, "+student.name+" için bugün saat "+calendarTime(prompt.lesson.starts_at)+"’te "+prompt.lesson.instrument.toLocaleLowerCase("tr-TR")+" dersimiz var. Görüşmek üzere :)";
+}
+
+function useStudentLessonCredits({ scope, student, students, lessons, onLessonSaved, runWrite, onSaved }) {
+  const latest = useRef({});
+  latest.current = { scope, student, students, lessons, onLessonSaved, runWrite, onSaved };
+  const storageKey = scope.actorUserId && scope.branchId ? "sonsuz-crm:lesson-credit:v320:"+scope.actorUserId+":"+scope.branchId : "";
+  const pendingRef = useRef(null);
+  const readSequence = useRef(0);
+  const writing = useRef(false);
+  const [pending,setPending] = useState(null);
+  const [snapshot,setSnapshot] = useState(null);
+  const [selection,setSelection] = useState(null);
+  const [message,setMessage] = useState(null);
+  const [busy,setBusy] = useState(false);
+  const [writeError,setWriteError] = useState(null);
+  const issue = pending?.storageKey === storageKey ? pending : null;
+  const sheet = selection?.scopeKey === scope.key ? selection : null;
+  const prompt = scope.ready && message?.scopeKey === scope.key ? message : null;
+
+  useEffect(()=>{
+    let prior = null;
+    if (storageKey) {
+      try {
+        const stored = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+        if (stored && stored.storageKey === storageKey && stored.branchId === scope.branchId
+          && stored.actorUserId === scope.actorUserId && stored.operationId && stored.input?.student_id
+          && ["grant","plan","result"].includes(stored.action)) prior = stored;
+      } catch {
+        // A new write also verifies that its operation id can be stored.
+      }
+    }
+    pendingRef.current = prior;
+    setPending(prior);
+  },[storageKey]);
+
+  const isCurrent = key => latest.current.scope.key === key && latest.current.scope.ready;
+  const visibleState = snapshot?.key === scope.key && snapshot.studentId === student?.id ? snapshot : EMPTY_LESSON_CREDIT_STATE;
+  const error = writeError?.key === scope.key ? writeError.text : "";
+  const readGrants = (branchId,studentId) => timedSingleLessonRequest(()=>supabase.rpc("read_student_lesson_credits",{
+    p_branch_id:branchId, p_student_id:studentId,
+  }));
+  const load = async (target = latest.current.student) => {
+    const { key, branchId, ready } = latest.current.scope;
+    const sequence = ++readSequence.current;
+    if (!target?.id || target.branch_id !== branchId) return;
+    if (!ready) {
+      setSnapshot({ key,studentId:target.id,readState:"error",grants:[],readError:"Öğrenci ve şube kayıtları doğrulanıyor. Bağlantı yenilendiğinde tekrar deneyin." });
+      return;
+    }
+    setSnapshot({ key,studentId:target.id,readState:"loading",grants:[],readError:"" });
+    const result = await readGrants(branchId,target.id);
+    if (!isCurrent(key) || sequence !== readSequence.current || latest.current.student?.id !== target.id) return;
+    const verified = !result.error && Array.isArray(result.data) && result.data.every(grant=>
+      grant.branch_id === branchId && grant.student_id === target.id);
+    setSnapshot({
+      key,studentId:target.id,readState:verified ? "ready" : "error",grants:verified ? result.data : [],
+      readError:verified ? "" : result.error?.code === "PGRST202" ? lessonCreditErrorText(result.error) : "Ders hakları alınamadı. Tekrar deneyin.",
+    });
+  };
+  const open = (kind,target,record) => {
+    if (!scope.ready || target?.branch_id !== scope.branchId || busy || issue || pendingRef.current) return;
+    if (kind !== "result" && (target.frozen || isStudentLeft(target) || isStudentDeleted(target))) return;
+    setWriteError(null);
+    setSelection({ kind,student:target,scopeKey:scope.key,...(kind === "plan" ? { grant:record } : kind === "result" ? { lesson:record } : {}) });
+  };
+  const openResult = (target,lesson) => {
+    if (isLessonCreditLesson(lesson) && lesson.lesson_status === "planned" && lesson.student_id === target?.id) open("result",target,lesson);
+  };
+  const closeSheet = () => {
+    if (!writing.current) setSelection(null);
+  };
+  const closePrompt = () => setMessage(null);
+  const openReminder = (target,lesson) => {
+    if (scope.ready && target?.branch_id === scope.branchId && lesson.student_id === target.id && lesson.branch_id === scope.branchId
+      && isLessonCreditLesson(lesson) && lesson.lesson_status === "planned" && calendarDayKey(lesson.starts_at) === calendarDayKey()) {
+      setMessage({ kind:"reminder",student:target,lesson,scopeKey:scope.key });
+    }
+  };
+  const finish = (receipt,request,key) => {
+    sessionStorage.removeItem(request.storageKey);
+    pendingRef.current = null;
+    setPending(null);
+    setWriteError(null);
+    setSelection(null);
+    if (receipt.lesson) latest.current.onLessonSaved?.(receipt.lesson);
+    const activeStudent = latest.current.student;
+    if (activeStudent?.id === receipt.student_id) void load(activeStudent);
+    const target = latest.current.students.find(item=>item.id === receipt.student_id && item.branch_id === request.branchId);
+    if (target && request.action !== "result") setMessage({ kind:request.action,student:target,grant:receipt.grant,lesson:receipt.lesson,scopeKey:key });
+    latest.current.onSaved?.(request.action);
+    return true;
+  };
+  const execute = async (request,recovery) => {
+    const { key,ready } = latest.current.scope;
+    if (!ready || writing.current || !request || request.storageKey !== storageKey) return false;
+    writing.current = true;
+    setBusy(true);
+    setWriteError(null);
+    const fail = text => { if (isCurrent(key)) setWriteError({ key,text }); return false; };
+    let sent = false;
+    try {
+      if (recovery) {
+        const result = await timedSingleLessonRequest(()=>supabase.rpc("read_student_lesson_credit_operation",{
+          p_branch_id:request.branchId, p_operation_id:request.operationId,
+        }));
+        if (!isCurrent(key)) return false;
+        if (result.error) return fail("İşlemin sonucu okunamadı. Bağlantıyı kontrol edip tekrar deneyin.");
+        if (lessonCreditReceiptMatches(result.data,request)) return finish(result.data,request,key);
+        if (result.data !== null) return fail("Dönen işlem kaydı istekle eşleşmedi. İşlem ayrıca incelenmeli.");
+      }
+      const result = await latest.current.runWrite(()=>{
+        sent = true;
+        return timedSingleLessonRequest(()=>supabase.rpc("manage_student_lesson_credit",{
+          p_branch_id:request.branchId,p_operation_id:request.operationId,p_action:request.action,p_input:request.input,
+        }));
+      });
+      if (!isCurrent(key)) return false;
+      if (!result.error && lessonCreditReceiptMatches(result.data,request)) return finish(result.data,request,key);
+      const code = String(result.error?.message || "");
+      if (bookingKnownRejection(result.error) || ["PGRST202","42501"].includes(result.error?.code)
+        || (code.startsWith("LESSON_CREDIT_") && !code.includes("OPERATION_CONFLICT"))) {
+        sessionStorage.removeItem(request.storageKey);
+        pendingRef.current = null;
+        setPending(null);
+        if (latest.current.student?.id === request.input.student_id && request.action !== "grant") void load(latest.current.student);
+        return fail(lessonCreditErrorText(result.error));
+      }
+      return fail("Kayıt sonucu doğrulanamadı. Aynı işlem kimliğiyle yeniden kontrol edin.");
+    } catch {
+      if (!sent && !recovery && isCurrent(key)) {
+        sessionStorage.removeItem(request.storageKey);
+        pendingRef.current = null;
+        setPending(null);
+        return fail("İşlem başlatılamadı. Bekleyen CRM işlemini sonuçlandırıp tekrar deneyin.");
+      }
+      return fail("Kayıt sonucu doğrulanamadı. Aynı işlem kimliğiyle yeniden kontrol edin.");
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
+  };
+  const save = (action,input) => {
+    if (!scope.ready || !storageKey || writing.current || pendingRef.current || !sheet || sheet.kind !== action
+      || sheet.student.id !== input?.student_id || sheet.student.branch_id !== scope.branchId) return false;
+    const request = { storageKey,branchId:scope.branchId,actorUserId:scope.actorUserId,operationId:crypto.randomUUID(),action,input };
+    try {
+      if (sessionStorage.getItem(storageKey)) {
+        setWriteError({ key:scope.key,text:"Önce bekleyen Ders Hakkı işlemini kontrol edin." });
+        return false;
+      }
+      sessionStorage.setItem(storageKey,JSON.stringify(request));
+    } catch {
+      setWriteError({ key:scope.key,text:"İşlem kimliği tarayıcıda saklanamadı. Kayıt başlatılmadı." });
+      return false;
+    }
+    pendingRef.current = request;
+    setPending(request);
+    return execute(request,false);
+  };
+  const retry = () => execute(pendingRef.current,true);
+
+  const verifyMessage = async selected => {
+    const { branchId } = latest.current.scope;
+    const key = selected.scopeKey;
+    if (!isCurrent(key)) return null;
+    const studentId = selected.student.id;
+    const studentRequest = timedSingleLessonRequest(()=>supabase.from("students").select("id,branch_id,name,phone").eq("branch_id",branchId).eq("id",studentId).maybeSingle());
+    const lessonRequest = selected.kind === "grant"
+      ? readGrants(branchId,studentId)
+      : timedSingleLessonRequest(()=>supabase.from("single_lessons").select("*").eq("branch_id",branchId).eq("student_id",studentId).eq("id",selected.lesson.id).maybeSingle());
+    const [recipient,evidence] = await Promise.all([studentRequest,lessonRequest]);
+    const target = recipient.data;
+    if (!isCurrent(key) || recipient.error || evidence.error || target?.id !== studentId || target?.branch_id !== branchId
+      || target.name !== selected.student.name || calendarAvailabilityPhone(target.phone) !== calendarAvailabilityPhone(selected.student.phone)) return null;
+    if (selected.kind === "grant") {
+      const grant = Array.isArray(evidence.data) && evidence.data.find(row=>row.id === selected.grant.id && row.student_id === studentId && row.branch_id === branchId);
+      if (!grant || grant.expires_on < calendarDayKey() || lessonCreditMessageText({ ...selected,grant },target) !== lessonCreditMessageText(selected)) return null;
+    } else {
+      const lesson = evidence.data;
+      if (!isLessonCreditLesson(lesson) || lesson.lesson_status !== "planned" || lesson.deleted_at || lesson.branch_id !== branchId
+        || lesson.student_id !== studentId || lesson.id !== selected.lesson.id
+        || (selected.kind === "reminder" && calendarDayKey(lesson.starts_at) !== calendarDayKey())
+        || lessonCreditMessageText({ ...selected,lesson },target) !== lessonCreditMessageText(selected)) return null;
+    }
+    return { phone:calendarAvailabilityPhone(target.phone),isCurrent:()=>isCurrent(key) };
+  };
+
+  return {
+    model:{
+      ...visibleState,error,busy,retryable:!!issue,canWrite:scope.ready,
+      canAssign:!!student && !student.frozen && !isStudentLeft(student) && !isStudentDeleted(student),
+      lessons:student ? lessons.filter(lesson=>lesson.student_id === student.id && lesson.branch_id === scope.branchId) : [],
+      onLoad:()=>load(),onGrant:()=>open("grant",student),onPlan:grant=>open("plan",student,grant),onResult:lesson=>openResult(student,lesson),onRetry:retry,
+    },
+    sheet,prompt,openResult,openReminder,save,closeSheet,closePrompt,verifyMessage,retry,
+    pending:!!issue,busy,error,
+  };
+}
+
+function LessonCreditWhatsAppSheet({ prompt,onVerify,onClose }) {
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState("");
+  const working = useRef(false);
+  const tab = useRef(null);
+  useEffect(()=>()=>{ tab.current?.close(); },[]);
+  const title = prompt.kind === "grant" ? "Ders Hakkı Mesajı" : prompt.kind === "plan" ? "Ders Planı Mesajı" : "Ders Hatırlatması";
+  const text = lessonCreditMessageText(prompt);
+  const phone = calendarAvailabilityPhone(prompt.student.phone);
+  const send = async () => {
+    if (working.current) return;
+    working.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      if (phone) {
+        tab.current = window.open("about:blank","_blank");
+        if (!tab.current) {
+          setError("Tarayıcı yeni pencereyi açamadı. Açılır pencere iznini kontrol edip tekrar deneyin.");
+          return;
+        }
+        tab.current.opener = null;
+      }
+      const verified = await onVerify(prompt);
+      if (!verified?.isCurrent() || verified.phone !== phone) {
+        setError("Alıcı veya ders bilgileri doğrulanamadı. Mesajı kullanmadan önce kaydı yeniden kontrol edin.");
+        return;
+      }
+      if (phone) {
+        if (!tab.current || tab.current.closed) {
+          setError("WhatsApp penceresi kapandı. Yeniden deneyin.");
+          return;
+        }
+        tab.current.location.replace("https://wa.me/"+phone+"?text="+encodeURIComponent(text));
+        tab.current = null;
+      } else await navigator.clipboard.writeText(text);
+      onClose();
+    } catch {
+      setError("Mesaj hazırlanamadı. Tekrar deneyin.");
+    } finally {
+      tab.current?.close();
+      tab.current = null;
+      working.current = false;
+      setBusy(false);
+    }
+  };
+  return <Sheet title={title} subtitle={prompt.student.name} onClose={()=>{ if (!working.current) onClose(); }}>
+    <div style={{ background:"#f9fafb",border:"1px solid #e5e7eb",borderRadius:12,padding:"12px 14px",marginBottom:12 }}>
+      <p style={{ margin:0,fontSize:13,color:"#475569",lineHeight:1.65,whiteSpace:"pre-line",overflowWrap:"anywhere" }}>{text}</p>
+    </div>
+    {error ? <p role="alert" style={{ color:"#b91c1c",fontSize:13 }}>{error}</p> : null}
+    <Btn bg="#25D366" onClick={send} disabled={busy}>{busy ? "Kontrol ediliyor…" : phone ? "WhatsApp'ta Aç" : "Mesajı Kopyala"}</Btn>
+    <Btn bg="#111" outline onClick={onClose} disabled={busy}>Kapat</Btn>
+  </Sheet>;
+}
+
 export default function App() {
   const preferredPeriodSchemaReadyRef = useRef(false);
   const [periodLoadIssue,setPeriodLoadIssue] = useState(null);
@@ -11266,6 +11776,8 @@ export default function App() {
   const [teachers, setTeachers] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [singleLessons, setSingleLessons] = useState([]);
+  const [lessonCreditLessons,setLessonCreditLessons] = useState([]);
+  const calendarSingleLessons = useMemo(()=>[...singleLessons,...lessonCreditLessons],[singleLessons,lessonCreditLessons]);
   const [singleLessonsLoading, setSingleLessonsLoading] = useState(false);
   const [singleLessonsLoaded, setSingleLessonsLoaded] = useState(false);
   const [singleLessonSheet, setSingleLessonSheet] = useState(null);
@@ -11504,6 +12016,30 @@ export default function App() {
   const calendarProgramScopeKey=JSON.stringify([authSession?.user?.id,currentBranch?.id,protectedDataLoadGenerationRef.current]);
   const calendarProgramReady=!!(giris && authSession?.user?.id && currentBranch?.id && loadedSources.students && loadedSources.teachers && browserOnline && !connectionRevalidationRequired && !programChangeIssue && !programChangeWritingRef.current);
   const [toast, setToast] = useState(null);
+  const activeCreditStudent = students.find(student=>student.id === detailSt?.id && student.branch_id === currentBranch?.id);
+  const lessonCredits = useStudentLessonCredits({
+    scope:{
+      key:paymentReceiptScopeKey,actorUserId:authSession?.user?.id,branchId:currentBranch?.id,
+      ready:paymentReceiptScopeRef.current.ready && loadedSources.students && loadedSources.teachers && singleLessonsLoaded,
+    },
+    student:activeCreditStudent,students,lessons:lessonCreditLessons,
+    onLessonSaved:lesson=>setLessonCreditLessons(previous=>{
+      const current = previous.find(row=>row.id === lesson.id);
+      if (!current) return [...previous,lesson];
+      return current.record_version > lesson.record_version ? previous : previous.map(row=>row.id === lesson.id ? lesson : row);
+    }),
+    runWrite:task=>runBranchScopedWrite(task),
+    onSaved:action=>pop(action === "grant" ? "Ders hakkı kaydedildi" : action === "plan" ? "Ders randevusu kaydedildi" : "Ders sonucu kaydedildi"),
+  });
+  const openCalendarSingleLesson = lesson => {
+    if (!isLessonCreditLesson(lesson)) {
+      setSingleLessonSheet({mode:"edit",lesson});
+      return;
+    }
+    const target = students.find(student=>student.id === lesson.student_id && student.branch_id === lesson.branch_id);
+    if (target && lesson.lesson_status === "planned") lessonCredits.openResult(target,lesson);
+    else if (target) setDetailSt(target);
+  };
   const trialAppointmentScopeKey = JSON.stringify([authSession?.user?.id,currentBranch?.id,protectedDataLoadGenerationRef.current]);
   const trialAppointmentReady = !!(giris && authSession?.user?.id && activeOrganization?.id && currentBranch?.id
     && browserOnline && !connectionRevalidationRequired && !accessContextLoading
@@ -12621,7 +13157,17 @@ export default function App() {
       setSingleLessonsLoading(false);
       return { ok:false, error:lessonResult.error };
     }
-    setSingleLessons(lessonResult.data || []);
+    const loaded = lessonResult.data || [];
+    setSingleLessons(loaded.filter(lesson=>!isLessonCreditLesson(lesson)));
+    setLessonCreditLessons(previous=>{
+      const latestCredits = new Map(previous.filter(lesson=>lesson.branch_id === branch.id).map(lesson=>[lesson.id,lesson]));
+      const rows = loaded.filter(isLessonCreditLesson).map(lesson=>{
+        const local = latestCredits.get(lesson.id);
+        latestCredits.delete(lesson.id);
+        return local && local.record_version > lesson.record_version ? local : lesson;
+      });
+      return latestCredits.size ? [...rows,...latestCredits.values()] : rows;
+    });
     setSingleLessonsLoaded(true);
     if (operationResult.error) {
       console.error("Tek Ders işlem güvenliği doğrulanamadı:",operationResult.error);
@@ -12887,6 +13433,7 @@ export default function App() {
     setTeachers([]);
     setExpenses([]);
     setSingleLessons([]);
+    setLessonCreditLessons([]);
     setMonthlyReports([]);
     newRegistrationReportStatesRef.current = {};
     setNewRegistrationReportStates({});
@@ -14344,6 +14891,7 @@ export default function App() {
       setTeachers([]);
       setExpenses([]);
       setSingleLessons([]);
+      setLessonCreditLessons([]);
       setSingleLessonsLoaded(false);
       setSingleLessonsLoading(false);
       setSingleLessonSecurityReady(false);
@@ -18270,7 +18818,7 @@ export default function App() {
   };
 
   const handleGoogleCalendarExport = () => {
-    const count = downloadGoogleCalendarICS(students,singleLessons);
+    const count = downloadGoogleCalendarICS(students,calendarSingleLessons);
     pop(count ? count + " ders Google Takvim dosyasına aktarıldı" : "Aktarılacak ders bulunamadı");
   };
 
@@ -18924,6 +19472,10 @@ export default function App() {
           </div>
         ) : null}
         {booking.banner}
+        {lessonCredits.pending && !lessonCredits.sheet ? <div role="alert" style={{ background:"#fff7ed",border:"1px solid #fdba74",borderRadius:12,padding:12,margin:"12px 0" }}>
+          <p style={{ margin:"0 0 8px",fontSize:13,color:"#92400e" }}>{lessonCredits.error || "Bekleyen Ders Hakkı işleminin sonucunu kontrol edin."}</p>
+          <Btn bg="#92400e" outline disabled={lessonCredits.busy || !lessonCredits.model.canWrite} onClick={lessonCredits.retry}>Ders Hakkı İşlemini Kontrol Et</Btn>
+        </div> : null}
         {periodLoadIssue ? (
           <div style={{...CARD,border:"1px solid #f59e0b",background:"#fffbeb",marginBottom:12}}>
             <p style={{margin:"0 0 8px",fontSize:13}}>{periodLoadIssue.kind==="invalid" ? "Bekleyen paket işlem kaydı okunamadı. Yeni yükleme durduruldu; kayıt incelenmeli." : periodLoadIssue.branchId!==currentBranch?.id ? "Bekleyen paket işlemini kontrol etmek için işlemin yapıldığı şubeye geçin." : "Bekleyen paket işleminin sonucunu kontrol edin. Aynı işlem kimliği kullanılır; ikinci paket oluşmaz."}</p>
@@ -19128,7 +19680,7 @@ export default function App() {
                 </AçılırBugünBölümü>
               );
             })()}
-            <BugünDersleri students={operationalStudents} onWA={handleWADers} onWATelafi={handleWATelafi} onReminderToggle={handleReminderToggle} onStudentClick={setDetailSt} onTelafiClick={(s) => { setDetailInitialTab("telafi"); setDetailSt(s); }} onLessonAction={(student,lesson)=>{ if(lesson?.id) setActionModal({student,lessonId:lesson.id}); }} onTelafiAction={(student,record)=>{ if(record?.id) setActionModal({student,kind:"telafi",makeupRecordId:record.id}); }} />
+            <BugünDersleri students={operationalStudents} creditStudents={students} creditLessons={lessonCreditLessons} now={singleLessonResultClock} onCreditAction={lessonCredits.openResult} onCreditReminder={lessonCredits.openReminder} onWA={handleWADers} onWATelafi={handleWATelafi} onReminderToggle={handleReminderToggle} onStudentClick={setDetailSt} onTelafiClick={(s) => { setDetailInitialTab("telafi"); setDetailSt(s); }} onLessonAction={(student,lesson)=>{ if(lesson?.id) setActionModal({student,lessonId:lesson.id}); }} onTelafiAction={(student,record)=>{ if(record?.id) setActionModal({student,kind:"telafi",makeupRecordId:record.id}); }} />
             <BugünEkDersleri students={operationalStudents} onWA={handleWAExtraLesson} onReminderToggle={handleExtraLessonReminderToggle} onOpen={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} />
             <BugünTekDersleri lessons={singleLessons} onWA={handleWASingleLesson} onReminderToggle={handleSingleLessonReminderToggle} onOpen={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onAction={openDailySingleLessonActions} busyIds={singleLessonBusyIds} actionsDisabled={!dailySingleLessonActionReady || dailySingleLessonActionBlocked || !!activePaymentReceipt} />
             <SonuçBekleyenTekDersler lessons={pendingSingleResults} busyIds={singleLessonBusyIds} onStatus={handleSingleLessonStatus} onOpen={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onManage={()=>setMainTab("tekders")} />
@@ -19153,7 +19705,7 @@ export default function App() {
               </AçılırBugünBölümü>
             ) : null}
             <BugünÖdemeleri students={operationalStudents} onPaymentNoticeConfirmed={handlePaymentDayReminder} paymentNoticeScopeKey={paymentReminderScopeKey} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onMesaj={(s)=>setMesajSt(s)} onStudentClick={setDetailSt} />
-            {pendingGoogleReviews.length===0 && pendingPeriodEvaluations.length===0 && overdueSinglePayments.length===0 && pendingSingleResults.length===0 && pendingMonthlyReports.length===0 && pendingWeeklyReports.length===0 && !weeklyVisibleState.error && operationalStudents.filter(s=>{ if (s.frozen) return false; const l=s.schedule.find(x=>x.status==="upcoming"); return l&&isToday(l.date); }).length===0 && todayExtraLessons(operationalStudents).length===0 && !singleLessons.some(lesson=>!lesson.deleted_at && lesson.lesson_status==="planned" && isToday(lesson.starts_at)) && !operationalStudents.some(s=>isÖdemeBekleyen(s)) && !operationalStudents.some(s=>!isStudentLeft(s)&&(s.telafi_records||[]).some(record=>isCurrentTelafi(record) && !makeupHasActivePlan(record))) && !operationalStudents.some(s=>!s.frozen&&!isStudentLeft(s)&&(s.telafi_records||[]).some(isTodayPlannedTelafi)) ? (
+            {pendingGoogleReviews.length===0 && pendingPeriodEvaluations.length===0 && overdueSinglePayments.length===0 && pendingSingleResults.length===0 && pendingMonthlyReports.length===0 && pendingWeeklyReports.length===0 && !weeklyVisibleState.error && operationalStudents.filter(s=>{ if (s.frozen) return false; const l=s.schedule.find(x=>x.status==="upcoming"); return l&&isToday(l.date); }).length===0 && todayExtraLessons(operationalStudents).length===0 && todayLessonCreditRows(lessonCreditLessons,students,singleLessonResultClock).length===0 && !singleLessons.some(lesson=>!lesson.deleted_at && lesson.lesson_status==="planned" && isToday(lesson.starts_at)) && !operationalStudents.some(s=>isÖdemeBekleyen(s)) && !operationalStudents.some(s=>!isStudentLeft(s)&&(s.telafi_records||[]).some(record=>isCurrentTelafi(record) && !makeupHasActivePlan(record))) && !operationalStudents.some(s=>!s.frozen&&!isStudentLeft(s)&&(s.telafi_records||[]).some(isTodayPlannedTelafi)) ? (
               <div style={{ textAlign:"center", padding:"48px 20px" }}>
                 <p style={{ fontSize:36 }}>☀️</p>
                 <p style={{ fontWeight:600, color:"#aaa" }}>Bugün için bir şey yok</p>
@@ -19162,8 +19714,8 @@ export default function App() {
           </div>
         ) : null}
 
-        {mainTab === "takvim" ? <TeacherCalendarPanel key={calendarProgramScopeKey} students={operationalStudents} teachers={teachers} singleLessons={singleLessons} branchId={currentBranch.id} branchName={currentBranch.name} scopeKey={calendarProgramScopeKey} programReady={calendarProgramReady} offset={weekOffset} setOffset={setWeekOffset} onStudentClick={setDetailSt} onSingleLessonClick={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onExtraLessonClick={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} calendarMoveReadScope={{ actorUserId:authSession?.user?.id, branchId:currentBranch?.id, generation:protectedDataLoadGenerationRef.current }} availabilityOpen={showCalendarAvailability} onAvailabilityOpen={()=>setShowCalendarAvailability(true)} onAvailabilityClose={()=>setShowCalendarAvailability(false)} /> : null}
-        {mainTab === "ogretmenler" ? <ÖğretmenlerPaneli students={students} teachers={teachers} singleLessons={singleLessons} onStudentClick={setDetailSt} onSingleLessonClick={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onExtraLessonClick={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} calendarMoveReadScope={{ actorUserId:authSession?.user?.id, branchId:currentBranch?.id, generation:protectedDataLoadGenerationRef.current }} /> : null}
+        {mainTab === "takvim" ? <TeacherCalendarPanel key={calendarProgramScopeKey} students={operationalStudents} teachers={teachers} singleLessons={calendarSingleLessons} branchId={currentBranch.id} branchName={currentBranch.name} scopeKey={calendarProgramScopeKey} programReady={calendarProgramReady} offset={weekOffset} setOffset={setWeekOffset} onStudentClick={setDetailSt} onSingleLessonClick={openCalendarSingleLesson} onExtraLessonClick={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} calendarMoveReadScope={{ actorUserId:authSession?.user?.id, branchId:currentBranch?.id, generation:protectedDataLoadGenerationRef.current }} availabilityOpen={showCalendarAvailability} onAvailabilityOpen={()=>setShowCalendarAvailability(true)} onAvailabilityClose={()=>setShowCalendarAvailability(false)} /> : null}
+        {mainTab === "ogretmenler" ? <ÖğretmenlerPaneli students={students} teachers={teachers} singleLessons={calendarSingleLessons} onStudentClick={setDetailSt} onSingleLessonClick={openCalendarSingleLesson} onExtraLessonClick={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} calendarMoveReadScope={{ actorUserId:authSession?.user?.id, branchId:currentBranch?.id, generation:protectedDataLoadGenerationRef.current }} /> : null}
         {mainTab === "tekders" ? <SingleLessonsPanel lessons={singleLessons} loading={singleLessonsLoading} onEdit={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onStatus={handleSingleLessonStatus} onPayment={handleSingleLessonPayment} onDelete={handleSingleLessonDelete} busyIds={singleLessonBusyIds} onTrialAppointment={lesson=>openTrialAppointment(lesson)} trialAppointmentOpeningId={trialAppointmentOpeningId} /> : null}
         {mainTab === "gelir" ? <FinansRaporu students={students} expenses={expenses} singleLessons={singleLessons} onExpenseAdd={handleExpenseAdd} onExpenseRemove={handleExpenseRemove} /> : null}
         {mainTab === "ozet" ? <>{weeklyReportReady?<WeeklyReportsSection key={weeklyReportScopeKey+":"+weeklyReportReady} current={weeklyVisibleState.current} reports={weeklyVisibleState.reports} onDownload={handleWeeklyReportDownload} busyId={weeklyDownloadingId} error={weeklyVisibleState.error} loading={weeklyVisibleState.loading} onCheck={()=>loadWeeklyReports()} />:null}<AylikOzet students={students} teachers={teachers} singleLessons={singleLessons} monthlyReports={monthlyReports} onMonthlyReportDownload={handleMonthlyReportDownload} downloadingReportId={downloadingReportId} onTeacherAdd={handleTeacherAdd} onTeacherToggle={handleTeacherToggle} newRegistrationReportStates={newRegistrationReportStates} newRegistrationReportStateReady={newRegistrationReportStateReady} newRegistrationReportStateError={newRegistrationReportStateError} newRegistrationReportBusyId={newRegistrationReportBusyId} onNewRegistrationReportToggle={handleNewRegistrationReportToggle} onNewRegistrationReportRetry={()=>loadNewRegistrationReportStates()} />
@@ -19333,7 +19885,13 @@ export default function App() {
       })() : null}
       {actionModal && actionModal.kind !== "telafi" ? <ActionSheet student={students.find(s=>s.id===actionModal.student.id)} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
       {telafiMessagePrompt ? <TelafiHakkiMesajSheet student={telafiMessagePrompt.student} record={telafiMessagePrompt.record} onClose={()=>setTelafiMessagePrompt(null)} onSent={async(result)=>{ setTelafiMessagePrompt(null); pop(result === "copied" ? "Telafi hakkı mesajı kopyalandı" : "Telafi hakkı mesajı WhatsApp'ta hazırlandı"); }} /> : null}
-      {detailSt ? <DetailSheet student={students.find(s=>s.id===detailSt.id)} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
+      {detailSt ? <DetailSheet student={students.find(s=>s.id===detailSt.id)} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
+      {lessonCredits.sheet ? <StudentLessonCreditSheet
+        key={[lessonCredits.sheet.scopeKey,lessonCredits.sheet.kind,lessonCredits.sheet.student.id,lessonCredits.sheet.grant?.id,lessonCredits.sheet.lesson?.id].join("|")}
+        sheet={lessonCredits.sheet} teachers={teachers} model={lessonCredits.model} onClose={lessonCredits.closeSheet} onSave={lessonCredits.save} /> : null}
+      {lessonCredits.prompt ? <LessonCreditWhatsAppSheet
+        key={[lessonCredits.prompt.kind,lessonCredits.prompt.grant?.id,lessonCredits.prompt.lesson?.id].join("|")}
+        prompt={lessonCredits.prompt} onVerify={lessonCredits.verifyMessage} onClose={lessonCredits.closePrompt} /> : null}
       {makeupReversalPrompt && makeupReversalPrompt.scopeKey===programJSON([authSession?.user?.id || "",currentBranch?.id || "",protectedDataLoadGenerationRef.current]) ? <MakeupReversalSheet key={makeupReversalPrompt.action+"|"+makeupReversalPrompt.record.id} prompt={makeupReversalPrompt} onClose={()=>setMakeupReversalPrompt(null)} onConfirm={async reason=>{const saved=await makeupReversal.reverse(makeupReversalPrompt,reason);if(saved || makeupReversal.isPending())setMakeupReversalPrompt(null);return saved;}} /> : null}
       {lessonEvaluationPrompt ? <WhatsAppPreviewSheet title={lessonEvaluationPrompt.type === "telafi" ? "Telafi Dersi Değerlendirmesi" : "Ders Değerlendirmesi"} subtitle={lessonEvaluationPrompt.student} text={msgDersDegerlendirmesi(lessonEvaluationPrompt.student, lessonEvaluationPrompt.record, lessonEvaluationPrompt.type)} onClose={()=>setLessonEvaluationPrompt(null)} onSent={async(result)=>{ setLessonEvaluationPrompt(null); pop(result === "copied" ? "Ders değerlendirmesi kopyalandı" : "Ders değerlendirmesi WhatsApp'ta hazırlandı"); }} /> : null}
       {telafiPlanMessagePrompt ? <TelafiPlanMesajSheet onVerify={()=>verifyMakeupPlanMessage(telafiPlanMessagePrompt.student,telafiPlanMessagePrompt.record)} student={telafiPlanMessagePrompt.student} record={telafiPlanMessagePrompt.record} onClose={()=>setTelafiPlanMessagePrompt(null)} onSent={async(result)=>{ setTelafiPlanMessagePrompt(null); pop(result === "copied" ? "Telafi planı mesajı kopyalandı" : "Telafi planı mesajı WhatsApp'ta hazırlandı"); }} /> : null}
