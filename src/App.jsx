@@ -6198,7 +6198,7 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
           <MiniMetric label="Ödev Yapma" value={scoreLabel(homeworkStats?.score)} tone={!homeworkStats?"neutral":homeworkStats.score>=8?"good":homeworkStats.score>=5?"warn":"danger"} />
           <MiniMetric label="Ödeme Alışkanlığı" value={scoreLabel(payStats?.score)} tone={payStats?.avgDelay>0?"warn":"info"} />
         </div>
-        <StudentLessonCreditSection key={student.id} model={lessonCreditModel} />
+        <StudentLessonCreditSection key={"lesson-credit|"+student.id} model={lessonCreditModel} />
         {np ? (
           <div style={SECTION}>
             <div style={{ display:"flex", justifyContent:"space-between", alignItems:"center" }}>
