@@ -1936,6 +1936,12 @@ function useStudentBooking(options) {
   const current=scope=>latest.current.ready && latest.current.scopeKey===scope;
   const finish=(x,data,scope)=>{
     if(!current(scope) || data?.id!==x.studentId || data.branch_id!==x.branch || !Number.isInteger(data.record_version) || data.record_version<1)return false;
+    const expectedSource=x.params.p_student?.registration_source;
+    if(x.kind==='enroll' && expectedSource!==undefined && data.registration_source!==expectedSource) {
+      persist({...x,state:'conflict'});
+      latest.current.notify('Kayıt kaynağı doğrulanamadı. Kayıt sonucunu üstteki uyarıdan kontrol edin.',9000);
+      return false;
+    }
     latest.current.onSaved(data,x.kind);persist(null,x.operationId);return data;
   };
   const execute=async(x,scope)=>{
@@ -1978,8 +1984,10 @@ function useStudentBooking(options) {
       ? await new Promise(resolve=>{resolver.current=resolve;setPlan({...draft,scope,initialReport});}) : [];
     if(!choices || !current(scope))return false;
     if(choices.programChoice)return choices;
-    const operationId=uid(),params=draft.kind==='enroll'?{p_student:draft.student,p_overrides:choices,p_operation_id:operationId}:{...draft.params,p_overrides:choices,p_operation_id:operationId};
-    const request=draft.kind==='enroll'?{student:draft.student,overrides:choices}:{studentId:params.p_student_id,branchId:params.p_branch_id,expectedRecordVersion:params.p_expected_record_version,totalCount:params.p_total_count,periodCount:params.p_period_count,plannedLessons:params.p_planned_lessons,overrides:choices};
+    const operationId=uid(),params=draft.kind==='enroll'
+      ? {p_student:{...draft.student,registration_source:draft.registrationSource},p_overrides:choices,p_operation_id:operationId}
+      : {...draft.params,p_overrides:choices,p_operation_id:operationId};
+    const request=draft.kind==='enroll'?{student:params.p_student,overrides:choices}:{studentId:params.p_student_id,branchId:params.p_branch_id,expectedRecordVersion:params.p_expected_record_version,totalCount:params.p_total_count,periodCount:params.p_period_count,plannedLessons:params.p_planned_lessons,overrides:choices};
     const x={actor:p.actor,branch:p.branch,studentId:draft.student.id,operationId,kind:draft.kind,params,request,state:'writing',createdAt:new Date().toISOString()};
     if(!navigator.locks?.request){p.notify('Güvenli kayıt için güncel bir tarayıcı gerekiyor.',8000);return false;}
     return await navigator.locks.request('sonsuz-booking:'+p.actor,{ifAvailable:true},async lock=>{
@@ -6486,10 +6494,27 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
   );
 }
 
+const REGISTRATION_SOURCES = {
+  referral: "Tavsiye",
+  personal_network: "Kişisel çevre",
+  instagram: "Instagram",
+  instagram_ad: "Instagram reklamı",
+  google: "Google Arama / Haritalar",
+  website: "Sonsuz Sanat web sitesi",
+  signage: "Tabela",
+  event: "Etkinlik / Atölye",
+  other: "Diğer",
+  unknown: "Bilinmiyor",
+};
+
+function isRegistrationSource(value) {
+  return typeof value === "string" && Object.hasOwn(REGISTRATION_SOURCES,value);
+}
+
 function AddSheet({ teachers, onClose, onAdd }) {
   const todayISO = turkeyDateKey();
   const firstTeacher = teachers.find(t => t.active);
-  const [f, setF] = useState({ name:"", teacher_id:firstTeacher?.id || "", phone:"", veli_adi:"", student_gender:"", guardian_gender:"", dogum_tarihi:"", lesson_start_date:todayISO, instrument:"Davul", lessonDuration:45, lessonSlots:[{ day:"Pazartesi", time:"15:00" }], count:4, firstDate:todayISO, ucret:"", last_raise_date:"" });
+  const [f, setF] = useState({ name:"", teacher_id:firstTeacher?.id || "", phone:"", veli_adi:"", student_gender:"", guardian_gender:"", dogum_tarihi:"", lesson_start_date:todayISO, registration_source:"", instrument:"Davul", lessonDuration:45, lessonSlots:[{ day:"Pazartesi", time:"15:00" }], count:4, firstDate:todayISO, ucret:"", last_raise_date:"" });
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [saveError, setSaveError] = useState("");
@@ -6528,6 +6553,11 @@ function AddSheet({ teachers, onClose, onAdd }) {
       <label style={LBL}>Telefon (WhatsApp)</label>
       <input style={INP} value={f.phone} onChange={e=>s("phone",e.target.value)} placeholder={PHONE_INPUT_PLACEHOLDER} aria-describedby="student-add-phone-help" type="tel" />
       <PhoneInputHint id="student-add-phone-help" />
+      <label style={LBL} htmlFor="student-registration-source">Bizi ilk nereden duydunuz?</label>
+      <select id="student-registration-source" style={INP} value={f.registration_source} onChange={e=>{s("registration_source",e.target.value);setSaveError("");}} required>
+        <option value="">Kaynak seçin</option>
+        {Object.entries(REGISTRATION_SOURCES).map(([code,label])=><option key={code} value={code}>{label}</option>)}
+      </select>
       <label style={LBL}>4 Ders Ücreti (TL)</label>
       <input style={INP} value={f.ucret} onChange={e=>s("ucret",e.target.value)} placeholder="5600" type="number" />
       <label style={LBL}>Son Zam Tarihi</label>
@@ -6562,6 +6592,9 @@ function AddSheet({ teachers, onClose, onAdd }) {
         if(!validFirstDate) { setSaveError("Öğrenci kaydı için geçerli bir İlk Ders Tarihi seçin."); return; }
         if (!validStudentGenderChanges({ student_gender:f.student_gender, guardian_gender:f.guardian_gender })) {
           setSaveError("Öğrenci ve veli için seçim yapın. Bilgi yoksa Belirtilmedi, veli yoksa Veli yok seçebilirsiniz."); return;
+        }
+        if (!isRegistrationSource(f.registration_source)) {
+          setSaveError("Kayıt kaynağını seçin. Kaynak bilgisi yoksa Bilinmiyor seçebilirsiniz."); return;
         }
         savingRef.current = true; setSaving(true); setSaveError("");
         try {
@@ -10040,6 +10073,47 @@ function BugünÖdemeleri({ students, onÖdemeAl, paymentSavingId="", onMesaj, o
   );
 }
 
+function countRegistrationSources(students) {
+  const counts = {};
+  for (const { registration_source: source } of students) {
+    if (source !== null && !isRegistrationSource(source)) return undefined;
+    const key = source === null ? "unrecorded" : source;
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  return counts;
+}
+
+function validRegistrationSourceCounts(counts,total) {
+  if (!counts || typeof counts !== "object" || Array.isArray(counts)
+    || !Number.isSafeInteger(total) || total < 0) return false;
+  const entries = Object.entries(counts);
+  return entries.every(([key,count])=>(key==="unrecorded" || isRegistrationSource(key))
+    && Number.isSafeInteger(count) && count > 0)
+    && entries.reduce((sum,[,count])=>sum+count,0)===total;
+}
+
+function registrationSourceRows(counts,total) {
+  if (!validRegistrationSourceCounts(counts,total) || !total) return [];
+  const percent = new Intl.NumberFormat("tr-TR",{ style:"percent", maximumFractionDigits:1 });
+  return Object.entries(counts).map(([key,count])=>({
+    key,
+    count,
+    label:key==="unrecorded" ? "Kaynak kaydedilmemiş" : REGISTRATION_SOURCES[key],
+    value:count+" ("+percent.format(count/total)+")",
+  })).sort((a,b)=>b.count-a.count || a.label.localeCompare(b.label,"tr-TR"));
+}
+
+function RegistrationSourceBreakdown({ counts, total }) {
+  const rows = registrationSourceRows(counts,total);
+  if (!rows.length) return null;
+  return <div role="group" aria-label="Kayıt Kaynakları" style={{ marginBottom:12, padding:"10px 12px", border:"1px solid #eef2f7", borderRadius:10, background:"#f8fafc", textAlign:"left" }}>
+    <p style={{ margin:"0 0 6px", fontSize:12, fontWeight:800, color:"#334155" }}>Kayıt Kaynakları</p>
+    <ul style={{ display:"grid", gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,230px),1fr))", gap:"4px 16px", listStyle:"none", margin:0, padding:0 }}>
+      {rows.map(row=><li key={row.key} style={{ display:"flex", justifyContent:"space-between", gap:8, fontSize:12, color:"#475569" }}><span>{row.label}</span><strong style={{ whiteSpace:"nowrap", color:"#6d28d9" }}>{row.value}</strong></li>)}
+    </ul>
+  </div>;
+}
+
 const WEEKLY_REPORT_START = "2026-10-12";
 const WEEKLY_REPORT_LIMIT = 1040;
 function weeklyShiftDate(day, count) {
@@ -10124,14 +10198,25 @@ function weeklyReportCanvas(report) {
   ctx.fillText(branchLabel,90,182);
   ctx.fillStyle="#64748b";ctx.font="24px Arial";ctx.fillText(report.label,90,230);
   const rows=[["Yapılan Deneme Dersi",report.trialCompletedCount],["Yeni Kayıt",report.newStudentCount],["Ayrılan Öğrenci",report.leftCount]];
-  rows.forEach(([label,count],i)=>{
-    const y=300+i*240;ctx.fillStyle="#fff";ctx.fillRect(90,y,1060,210);
+  const sources=registrationSourceRows(report.newRegistrationSourceCounts,report.newStudentCount);
+  let y=300;
+  rows.forEach(([label,count],index)=>{
+    const showSources=index===1 && sources.length>0;
+    const height=210+(showSources ? 26+Math.ceil(sources.length/2)*26 : 0);
+    ctx.fillStyle="#fff";ctx.fillRect(90,y,1060,height);
     ctx.fillStyle="#64748b";ctx.font="bold 27px Arial";ctx.fillText(label,125,y+60);
     ctx.fillStyle="#6d28d9";ctx.font="bold 78px Arial";ctx.fillText(String(count),125,y+157);
+    if (showSources) {
+      ctx.fillStyle="#334155";ctx.font="bold 22px Arial";ctx.fillText("Kayıt Kaynakları",125,y+197);
+      ctx.font="20px Arial";
+      sources.forEach(({ label, value },i)=>ctx.fillText(label+" "+value,125+(i%2)*515,y+225+Math.floor(i/2)*26,480));
+    }
+    y+=height+30;
   });
-  ctx.fillStyle="#334155";ctx.font="24px Arial";
-  ctx.font="22px Arial";ctx.fillText("Yeni kayıt, CRM’ye kaydedildiği tarihe göre sayılır.",90,1150);
-  ctx.fillText("Dondurma ve arşivleme, ayrılma sayısına dahil değildir.",90,1190);
+  const notesY=Math.max(1150,y+75);
+  ctx.fillStyle="#334155";
+  ctx.font="22px Arial";ctx.fillText("Yeni kayıt, CRM’ye kaydedildiği tarihe göre sayılır.",90,notesY);
+  ctx.fillText("Dondurma ve arşivleme, ayrılma sayısına dahil değildir.",90,notesY+40);
   ctx.fillStyle="#64748b";ctx.font="20px Arial";
   const generated=new Intl.DateTimeFormat("tr-TR",{timeZone:"Europe/Istanbul",dateStyle:"medium",timeStyle:"short"}).format(new Date(report.generatedAt));
   ctx.fillText("Oluşturulma: "+generated+" · İstanbul saati",90,1550);
@@ -10152,7 +10237,7 @@ function WeeklyReportMetrics({data}) {
     <MiniMetric label="Yapılan Deneme" value={data.trialCompletedCount} tone="info" />
     <MiniMetric label="Yeni Kayıt" value={data.newStudentCount} tone="special" />
     <MiniMetric label="Ayrılan" value={data.leftCount} tone="danger" />
-  </div></>;
+  </div><RegistrationSourceBreakdown counts={data.newRegistrationSourceCounts} total={data.newStudentCount} /></>;
 }
 function WeeklyReportPreviewSheet({report,onClose,onDownload,busy}) {
   return <Sheet title="Haftalık Rapor" subtitle={report.branchName+" · "+report.label} onClose={onClose}>
@@ -10324,6 +10409,7 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
   const operational = (students || []).filter(student=>!isStudentDeleted(student));
   const activeStudents = operational.filter(student=>studentWasActiveAt(student,monthEnd));
   const newStudents = operational.filter(student=>inMonth(student.lesson_start_date || student.lessonStartDate,targetMonth) && !withdrawnNewRegistrationIds.has(student.id));
+  const newRegistrationSourceCounts = countRegistrationSources(newStudents);
   const lessonAverage = lessonScores.length ? roundedScore(lessonScores.reduce((sum,score)=>sum+score,0)/lessonScores.length) : null;
   const periodAverage = periodEvaluations.length ? roundedScore(periodEvaluations.reduce((sum,evaluation)=>sum+(Number(evaluation.periodScore)||0),0)/periodEvaluations.length) : null;
 
@@ -10348,6 +10434,7 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
     expenseCategories:Object.entries(expenseCategories).sort((a,b)=>b[1]-a[1]),
     activeStudentCount:activeStudents.length,
     newStudentCount:newStudents.length,
+    ...(newRegistrationSourceCounts && { newRegistrationSourceCounts }),
     frozenCount:frozenIds.size,
     leftCount:leftIds.size,
     normalLessonCount:normalLessons.length,
@@ -10379,10 +10466,12 @@ function concatPdfBytes(parts) {
   return output;
 }
 
-function jpegImagePdfBytes(jpegBytes,width,height) {
+function jpegImagePdfBytes(jpegBytes,width,height,fitHeight=false) {
   const encode = value=>new TextEncoder().encode(value);
   const objects = [];
-  const content = "q\n595.28 0 0 841.89 0 0 cm\n/Im0 Do\nQ\n";
+  const imageWidth = fitHeight ? Math.min(595.28,841.89*width/height) : 595.28;
+  const imageOffset = (595.28-imageWidth)/2;
+  const content = `q\n${imageWidth.toFixed(2)} 0 0 841.89 ${imageOffset ? imageOffset.toFixed(2) : 0} 0 cm\n/Im0 Do\nQ\n`;
   objects[1] = encode("<< /Type /Catalog /Pages 2 0 R >>");
   objects[2] = encode("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
   objects[3] = encode("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>");
@@ -10424,10 +10513,10 @@ function wrapCanvasText(ctx,text,maxWidth) {
   return lines.length ? lines : ["—"];
 }
 
-function monthlyReportCanvas(report) {
+const MONTHLY_REPORT_PDF_HEIGHT = 1754;
+function monthlyReportCanvas(report, height = MONTHLY_REPORT_PDF_HEIGHT) {
   const scale = 2;
   const width = 1240;
-  const height = 1754;
   const canvas = document.createElement("canvas");
   canvas.width = width*scale;
   canvas.height = height*scale;
@@ -10437,6 +10526,8 @@ function monthlyReportCanvas(report) {
   ctx.fillRect(0,0,width,height);
   const margin = 72;
   const contentWidth = width-margin*2;
+  const sectionBodyWidth = contentWidth-78;
+  const sectionBodyFont = "600 19px Arial";
   let y = 70;
 
   ctx.fillStyle = "#6d28d9";
@@ -10472,15 +10563,15 @@ function monthlyReportCanvas(report) {
   y += 158;
 
   const drawSection = (title,rows,accent="#6d28d9")=>{
-    ctx.font = "600 19px Arial";
-    const prepared = rows.flatMap(row=>wrapCanvasText(ctx,row,contentWidth-78));
+    ctx.font = sectionBodyFont;
+    const prepared = rows.flatMap(row=>wrapCanvasText(ctx,row,sectionBodyWidth));
     const sectionHeight = 64+prepared.length*29+20;
     roundedCanvasRect(ctx,margin,y,contentWidth,sectionHeight,18,"#ffffff");
     ctx.fillStyle = accent;
     ctx.font = "900 22px Arial";
     ctx.fillText(title,margin+28,y+38);
     ctx.fillStyle = "#3f3947";
-    ctx.font = "600 19px Arial";
+    ctx.font = sectionBodyFont;
     prepared.forEach((line,index)=>ctx.fillText("• "+line,margin+30,y+76+index*29));
     y += sectionHeight+16;
   };
@@ -10495,8 +10586,18 @@ function monthlyReportCanvas(report) {
     `${report.noShowCount} no-show · ${report.lastMinuteCount} son dakika iptali · ${Number(report.informedCancellationCount)||0} haberli iptal / telafi yok`,
     `${report.makeupCreatedCount} telafi hakkı oluşturuldu · ${report.makeupExpiredCount} telafi hakkının süresi doldu`,
   ],"#0369a1");
+  const sources = registrationSourceRows(report.newRegistrationSourceCounts,report.newStudentCount);
+  const sourceLines = [];
+  for (const { label, value } of sources) {
+    const entry = label+" "+value;
+    const last = sourceLines.at(-1);
+    const joined = last ? last+" · "+entry : entry;
+    if (last && ctx.measureText(joined).width <= sectionBodyWidth) sourceLines[sourceLines.length-1] = joined;
+    else sourceLines.push(entry);
+  }
   drawSection("Öğrenciler ve Takip",[
     `${report.newStudentCount} yeni kayıt · ${report.frozenCount} donduran · ${report.leftCount} ayrılan`,
+    ...(sourceLines.length ? ["Kayıt Kaynakları",...sourceLines] : []),
     `Ay sonunda ${report.activeStudentCount} aktif öğrenci`,
   ],"#7e22ce");
   const pieceSummary = report.pieces.length
@@ -10511,6 +10612,7 @@ function monthlyReportCanvas(report) {
   if (report.teacherRows.length>12) teacherSummary.push(`ve ${report.teacherRows.length-12} öğretmen daha`);
   drawSection("Öğretmen Ders Dağılımı",teacherSummary,"#475569");
 
+  if (sources.length && y>height-72) return monthlyReportCanvas(report,y+72);
   ctx.fillStyle = "#8b8492";
   ctx.font = "600 17px Arial";
   ctx.fillText("Bu rapor Sonsuz Sanat CRM kayıtlarının değişmez aylık fotoğrafıdır.",margin,height-48);
@@ -10521,7 +10623,7 @@ async function downloadMonthlyReportPdf(report) {
   const canvas = monthlyReportCanvas(report);
   const jpegBlob = await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error("PDF görseli oluşturulamadı")),"image/jpeg",0.98));
   const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
-  const pdfBytes = jpegImagePdfBytes(jpegBytes,canvas.width,canvas.height);
+  const pdfBytes = jpegImagePdfBytes(jpegBytes,canvas.width,canvas.height,canvas.height>MONTHLY_REPORT_PDF_HEIGHT*2);
   const url = URL.createObjectURL(new Blob([pdfBytes],{ type:"application/pdf" }));
   const link = document.createElement("a");
   link.href = url;
@@ -10543,6 +10645,7 @@ function MonthlyReportPreviewSheet({ report, onClose, onDownload, downloading })
     {Number(report.schemaVersion)>=2 ? <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Gelir Dağılımı</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>Paket ve Ek Ders: {(Number(report.studentRevenue)||0).toLocaleString("tr-TR")} TL · Tek Ders: {(Number(report.singleLessonRevenue)||0).toLocaleString("tr-TR")} TL</p></div> : null}
     <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Dersler</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>{report.normalLessonCount} normal · {report.makeupCompletedCount} telafi · {report.extraLessonCount} ek ders · {report.noShowCount} no-show · {Number(report.informedCancellationCount)||0} haberli iptal / telafi yok</p></div>
     <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Öğrenciler</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>{report.newStudentCount} yeni kayıt · {report.frozenCount} donduran · {report.leftCount} ayrılan</p></div>
+    <RegistrationSourceBreakdown counts={report.newRegistrationSourceCounts} total={report.newStudentCount} />
     <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Eğitim</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>Ders ortalaması: {report.lessonAverage===null?"—":fmtNumber(report.lessonAverage)+"/100"} · Dönem ortalaması: {report.periodAverage===null?"—":fmtNumber(report.periodAverage)+"/100"} · {report.pieces.length} parça kaydı</p></div>
     <Btn bg="#6d28d9" onClick={()=>onDownload(report)} disabled={downloading}>{downloading ? "PDF hazırlanıyor..." : "PDF İndir"}</Btn>
     <Btn bg="#111" outline onClick={onClose}>Kapat</Btn>
@@ -10669,6 +10772,8 @@ function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMon
           .crm-monthly-summary-metrics > div:nth-child(2) > p:first-child { font-size:16px !important; }
         `}</style>
       </div>
+
+      {newRegistrationReportStateReady ? <RegistrationSourceBreakdown counts={countRegistrationSources(raporaDahilYeniKayitlar)} total={raporaDahilYeniKayitlar.length} /> : null}
 
       {!lifecycleKnown ? <div style={{ background:"#fffbeb", border:"1px solid #fde68a", borderRadius:12, padding:"10px 12px", marginBottom:14 }}><p style={{ margin:0, fontSize:12, color:"#92400e", fontWeight:700 }}>Dondurma ve ayrılma tarihçesi Ağustos 2026 itibarıyla kesin tutulur; önceki aylar tahmin edilmez.</p></div> : null}
 
@@ -17592,6 +17697,7 @@ export default function App() {
     const genderChanges = { student_gender:f.student_gender, guardian_gender:f.guardian_gender };
     if (!validStudentGenderChanges(genderChanges)) { pop("Öğrenci ve veli cinsiyeti için seçim yapın; bilgi yoksa Belirtilmedi seçebilirsiniz.",6000); return null; }
     if (!isValidLocalDateInput(f.firstDate)) { pop("Geçerli bir İlk Ders Tarihi seçin; öğrenci kaydı gönderilmedi.",7000); return null; }
+    if (!isRegistrationSource(f.registration_source)) { pop("Geçerli bir kayıt kaynağı seçin.",7000); return null; }
     const from = new Date(f.firstDate+"T12:00:00");
     const slots = normalizeSlots(f.lessonSlots);
     const packageLessonCount = Math.max(1, parseInt(f.count)||PAYMENT_PACK_SIZE);
@@ -17605,7 +17711,7 @@ export default function App() {
       schedule: buildScheduleSlots(slots, packageLessonCount, from, f.lessonDuration), ek_dersler: [],
     };
     const payload={...studentPayload(newStudent,1,uid()),...genderChanges};
-    return booking.start({kind:'enroll',student:payload,lessons:payload.schedule,expectedVersion:null});
+    return booking.start({kind:'enroll',student:payload,registrationSource:f.registration_source,lessons:payload.schedule,expectedVersion:null});
   };
 
   const handleCommunicationMessage = async (student, text, successText) => {
