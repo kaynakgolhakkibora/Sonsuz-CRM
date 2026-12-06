@@ -10401,6 +10401,13 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
     acc[category] = (acc[category] || 0) + (Number(expense.amount) || 0);
     return acc;
   },{});
+  const expenseDescriptions = monthExpenses.flatMap(expense=>{
+    const category = expense.category || "Diğer";
+    const description = expense.title?.trim();
+    return description && description !== category
+      ? [{ expenseId:expense.id, description, category, amount:Number(expense.amount) || 0 }]
+      : [];
+  });
   const studentRevenue = payments.reduce((sum,payment)=>sum+payment.amount,0);
   const singleLessonPayments = singleLessonPaymentsForMonth(singleLessons,targetMonth);
   const singleLessonRevenue = singleLessonPayments.reduce((sum,payment)=>sum+(Number(payment.tutar)||0),0);
@@ -10432,6 +10439,7 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
     singleLessonPaymentCount:singleLessonPayments.length,
     expenseCount:monthExpenses.length,
     expenseCategories:Object.entries(expenseCategories).sort((a,b)=>b[1]-a[1]),
+    ...(expenseDescriptions.length && { expenseDescriptions }),
     activeStudentCount:activeStudents.length,
     newStudentCount:newStudents.length,
     ...(newRegistrationSourceCounts && { newRegistrationSourceCounts }),
@@ -10466,30 +10474,37 @@ function concatPdfBytes(parts) {
   return output;
 }
 
-function jpegImagePdfBytes(jpegBytes,width,height,fitHeight=false) {
+function jpegImagePdfBytes(jpegBytes,width,height,fitHeight=false,additionalPages=[]) {
   const encode = value=>new TextEncoder().encode(value);
   const objects = [];
-  const imageWidth = fitHeight ? Math.min(595.28,841.89*width/height) : 595.28;
-  const imageOffset = (595.28-imageWidth)/2;
-  const content = `q\n${imageWidth.toFixed(2)} 0 0 841.89 ${imageOffset ? imageOffset.toFixed(2) : 0} 0 cm\n/Im0 Do\nQ\n`;
+  const pages = [{ jpegBytes,width,height,fitHeight },...additionalPages];
+  const pageIds = pages.map((_,index)=>3+index*3);
   objects[1] = encode("<< /Type /Catalog /Pages 2 0 R >>");
-  objects[2] = encode("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
-  objects[3] = encode("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>");
-  objects[4] = concatPdfBytes([encode(`<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >>\nstream\n`),jpegBytes,encode("\nendstream")]);
-  objects[5] = encode(`<< /Length ${content.length} >>\nstream\n${content}endstream`);
+  objects[2] = encode(`<< /Type /Pages /Kids [${pageIds.map(id=>id+" 0 R").join(" ")}] /Count ${pages.length} >>`);
+  pages.forEach((page,index)=>{
+    const pageId = pageIds[index];
+    const imageId = pageId+1;
+    const contentId = pageId+2;
+    const imageWidth = page.fitHeight ? Math.min(595.28,841.89*page.width/page.height) : 595.28;
+    const imageOffset = (595.28-imageWidth)/2;
+    const content = `q\n${imageWidth.toFixed(2)} 0 0 841.89 ${imageOffset ? imageOffset.toFixed(2) : 0} 0 cm\n/Im0 Do\nQ\n`;
+    objects[pageId] = encode(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 ${imageId} 0 R >> >> /Contents ${contentId} 0 R >>`);
+    objects[imageId] = concatPdfBytes([encode(`<< /Type /XObject /Subtype /Image /Width ${page.width} /Height ${page.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${page.jpegBytes.length} >>\nstream\n`),page.jpegBytes,encode("\nendstream")]);
+    objects[contentId] = encode(`<< /Length ${content.length} >>\nstream\n${content}endstream`);
+  });
   const parts = [encode("%PDF-1.4\n%1234\n")];
   const offsets = [0];
   let length = parts[0].length;
-  for (let i=1;i<=5;i++) {
+  for (let i=1;i<objects.length;i++) {
     offsets[i] = length;
     const bytes = concatPdfBytes([encode(`${i} 0 obj\n`),objects[i],encode("\nendobj\n")]);
     parts.push(bytes);
     length += bytes.length;
   }
   const xrefOffset = length;
-  const xref = ["xref","0 6","0000000000 65535 f "];
-  for (let i=1;i<=5;i++) xref.push(String(offsets[i]).padStart(10,"0")+" 00000 n ");
-  parts.push(encode(xref.join("\n")+`\ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`));
+  const xref = ["xref","0 "+objects.length,"0000000000 65535 f "];
+  for (let i=1;i<objects.length;i++) xref.push(String(offsets[i]).padStart(10,"0")+" 00000 n ");
+  parts.push(encode(xref.join("\n")+`\ntrailer\n<< /Size ${objects.length} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF`));
   return concatPdfBytes(parts);
 }
 
@@ -10500,7 +10515,7 @@ function roundedCanvasRect(ctx,x,y,width,height,radius,fill) {
   ctx.fill();
 }
 
-function wrapCanvasText(ctx,text,maxWidth) {
+function wrapCanvasText(ctx,text,maxWidth,breakLongWords=false) {
   const words = String(text || "").split(/\s+/).filter(Boolean);
   const lines = [];
   let line = "";
@@ -10508,6 +10523,17 @@ function wrapCanvasText(ctx,text,maxWidth) {
     const candidate = line ? line+" "+word : word;
     if (line && ctx.measureText(candidate).width > maxWidth) { lines.push(line); line = word; }
     else line = candidate;
+    if (breakLongWords && ctx.measureText(line).width > maxWidth) {
+      let chunk = "";
+      for (const character of line) {
+        if (chunk && ctx.measureText(chunk+character).width > maxWidth) {
+          lines.push(chunk);
+          chunk = "";
+        }
+        chunk += character;
+      }
+      line = chunk;
+    }
   });
   if (line) lines.push(line);
   return lines.length ? lines : ["—"];
@@ -10619,11 +10645,79 @@ function monthlyReportCanvas(report, height = MONTHLY_REPORT_PDF_HEIGHT) {
   return canvas;
 }
 
-async function downloadMonthlyReportPdf(report) {
-  const canvas = monthlyReportCanvas(report);
+function* monthlyExpenseDescriptionCanvases(report) {
+  if (!report.expenseDescriptions?.length) return;
+  const canvas = document.createElement("canvas");
+  canvas.width = 1240;
+  canvas.height = MONTHLY_REPORT_PDF_HEIGHT;
+  const ctx = canvas.getContext("2d");
+  const margin = 72;
+  const bodyWidth = canvas.width-margin*2;
+  const firstLine = 244;
+  const lastLine = canvas.height-100;
+  const lineHeight = 34;
+  const descriptionFont = "600 27px Arial";
+  let pageNumber = 0;
+  let y;
+  const startPage = ()=>{
+    ctx.fillStyle = "#fff";
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    ctx.fillStyle = "#6d28d9";
+    ctx.font = "800 25px Arial";
+    ctx.fillText(String(report.branchName || "SONSUZ SANAT").toLocaleUpperCase("tr-TR"),margin,70,bodyWidth);
+    ctx.fillStyle = "#17131d";
+    ctx.font = "900 46px Arial";
+    ctx.fillText("Gider Açıklamaları",margin,126);
+    ctx.fillStyle = "#64748b";
+    ctx.font = "600 24px Arial";
+    ctx.fillText(report.label,margin,174,bodyWidth);
+    ctx.font = "600 20px Arial";
+    ctx.fillText("Gider açıklamaları · "+(++pageNumber),margin,canvas.height-48);
+    y = firstLine;
+  };
+
+  startPage();
+  for (const { description, category, amount } of report.expenseDescriptions) {
+    ctx.font = descriptionFont;
+    const lines = wrapCanvasText(ctx,description,bodyWidth,true);
+    const rowHeight = lineHeight*(lines.length+1)+16;
+    if (y > firstLine && y+rowHeight > lastLine) {
+      yield canvas;
+      startPage();
+    }
+    ctx.fillStyle = "#6d28d9";
+    ctx.font = "700 23px Arial";
+    ctx.fillText(category+" · "+amount.toLocaleString("tr-TR")+" TL",margin,y,bodyWidth);
+    y += lineHeight;
+    for (const line of lines) {
+      if (y > lastLine) {
+        yield canvas;
+        startPage();
+      }
+      ctx.fillStyle = "#17131d";
+      ctx.font = descriptionFont;
+      ctx.fillText(line,margin,y);
+      y += lineHeight;
+    }
+    ctx.fillStyle = "#e2e8f0";
+    ctx.fillRect(margin,y-14,bodyWidth,1);
+    y += 16;
+  }
+  yield canvas;
+}
+
+async function monthlyReportJpegPage(canvas) {
   const jpegBlob = await new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new Error("PDF görseli oluşturulamadı")),"image/jpeg",0.98));
-  const jpegBytes = new Uint8Array(await jpegBlob.arrayBuffer());
-  const pdfBytes = jpegImagePdfBytes(jpegBytes,canvas.width,canvas.height,canvas.height>MONTHLY_REPORT_PDF_HEIGHT*2);
+  return { jpegBytes:new Uint8Array(await jpegBlob.arrayBuffer()),width:canvas.width,height:canvas.height };
+}
+
+async function downloadMonthlyReportPdf(report) {
+  const overview = await monthlyReportJpegPage(monthlyReportCanvas(report));
+  const additionalPages = [];
+  for (const canvas of monthlyExpenseDescriptionCanvases(report)) {
+    additionalPages.push(await monthlyReportJpegPage(canvas));
+  }
+  const pdfBytes = jpegImagePdfBytes(overview.jpegBytes,overview.width,overview.height,overview.height>MONTHLY_REPORT_PDF_HEIGHT*2,additionalPages);
   const url = URL.createObjectURL(new Blob([pdfBytes],{ type:"application/pdf" }));
   const link = document.createElement("a");
   link.href = url;
@@ -10643,6 +10737,15 @@ function MonthlyReportPreviewSheet({ report, onClose, onDownload, downloading })
       <MiniMetric label="Ay Sonu Aktif" value={report.activeStudentCount} tone="info" />
     </div>
     {Number(report.schemaVersion)>=2 ? <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Gelir Dağılımı</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>Paket ve Ek Ders: {(Number(report.studentRevenue)||0).toLocaleString("tr-TR")} TL · Tek Ders: {(Number(report.singleLessonRevenue)||0).toLocaleString("tr-TR")} TL</p></div> : null}
+    {report.expenseDescriptions?.length ? <section aria-label="Gider Açıklamaları" style={{ ...SECTION, padding:"13px 14px", textAlign:"left" }}>
+      <p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Gider Açıklamaları</p>
+      <ul style={{ display:"grid", gap:8, margin:0, padding:0, listStyle:"none" }}>
+        {report.expenseDescriptions.map(({ expenseId, description, category, amount })=><li key={expenseId} style={{ borderTop:"1px solid #f1f5f9", paddingTop:7 }}>
+          <p style={{ margin:"0 0 2px", fontSize:13, fontWeight:750, overflowWrap:"anywhere" }}>{description}</p>
+          <p style={{ margin:0, fontSize:12, color:"#475569" }}>{category} · {amount.toLocaleString("tr-TR")} TL</p>
+        </li>)}
+      </ul>
+    </section> : null}
     <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Dersler</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>{report.normalLessonCount} normal · {report.makeupCompletedCount} telafi · {report.extraLessonCount} ek ders · {report.noShowCount} no-show · {Number(report.informedCancellationCount)||0} haberli iptal / telafi yok</p></div>
     <div style={{ ...SECTION, padding:"13px 14px" }}><p style={{ margin:"0 0 7px", fontSize:12, fontWeight:800 }}>Öğrenciler</p><p style={{ margin:0, fontSize:12, color:"#64748b", lineHeight:1.6 }}>{report.newStudentCount} yeni kayıt · {report.frozenCount} donduran · {report.leftCount} ayrılan</p></div>
     <RegistrationSourceBreakdown counts={report.newRegistrationSourceCounts} total={report.newStudentCount} />
@@ -10843,7 +10946,8 @@ function FinansRaporu({ students, expenses, singleLessons=[], onExpenseAdd, onEx
   const [showExpenseForm, setShowExpenseForm] = useState(false);
   const [savingExpense, setSavingExpense] = useState(false);
   const [expenseError, setExpenseError] = useState("");
-  const [expenseForm, setExpenseForm] = useState({ category:"Kira", amount:"", expense_date:localDateKey(), is_recurring:false });
+  const [expenseForm, setExpenseForm] = useState({ category:"Kira", amount:"", description:"", expense_date:localDateKey(), is_recurring:false });
+  const expenseDescriptionId = useId();
   const [expenseHeaderTarget, setExpenseHeaderTarget] = useState(null);
   useEffect(()=>{ setExpenseHeaderTarget(document.getElementById("crm-finance-header-action")); },[]);
   const simdi = new Date();
@@ -10876,7 +10980,7 @@ function FinansRaporu({ students, expenses, singleLessons=[], onExpenseAdd, onEx
 
   const openExpenseForm = () => {
     const sameMonth = hedefAy.getFullYear() === simdi.getFullYear() && hedefAy.getMonth() === simdi.getMonth();
-    setExpenseForm({ category:"Kira", amount:"", expense_date:sameMonth ? localDateKey(simdi) : localDateKey(hedefAy), is_recurring:false });
+    setExpenseForm({ category:"Kira", amount:"", description:"", expense_date:sameMonth ? localDateKey(simdi) : localDateKey(hedefAy), is_recurring:false });
     setExpenseError("");
     setShowExpenseForm(true);
   };
@@ -10889,7 +10993,8 @@ function FinansRaporu({ students, expenses, singleLessons=[], onExpenseAdd, onEx
     }
     setExpenseError("");
     setSavingExpense(true);
-    const saved = await onExpenseAdd({ ...expenseForm, title:expenseForm.category, amount });
+    const { description,...details } = expenseForm;
+    const saved = await onExpenseAdd({ ...details, title:description.trim() || details.category, amount });
     setSavingExpense(false);
     if (saved) setShowExpenseForm(false);
   };
@@ -10955,7 +11060,7 @@ function FinansRaporu({ students, expenses, singleLessons=[], onExpenseAdd, onEx
           const canStopRecurring = expense.is_recurring && !expense.recurring_until && hedefAyBaslangici >= buAyBaslangici;
           return (
             <div key={expense.id} style={{ display:"flex", justifyContent:"space-between", alignItems:"center", gap:10, padding:"10px 0", borderBottom:index<ayGiderleri.length-1?"1px solid #f0f0f0":"none" }}>
-              <div style={{ textAlign:"left" }}>
+              <div style={{ textAlign:"left", minWidth:0, overflowWrap:"anywhere" }}>
                 <p style={{ margin:0, fontSize:14, fontWeight:750, color:"#111" }}>{expense.title}</p>
                 <p style={{ margin:"2px 0 0", fontSize:11, color:"#888" }}>{expense.category} · {expense.is_recurring ? `Her ay · ${fmtMed(expense.expense_date)} başlangıç` : fmtMed(expense.expense_date)}</p>
               </div>
@@ -10993,6 +11098,8 @@ function FinansRaporu({ students, expenses, singleLessons=[], onExpenseAdd, onEx
           <select style={INP} value={expenseForm.category} onChange={e=>setExpenseForm(f=>({...f,category:e.target.value}))}>{EXPENSE_CATEGORIES.map(category=><option key={category}>{category}</option>)}</select>
           <label style={LBL}>Tutar</label>
           <input style={INP} type="number" min="0" step="0.01" value={expenseForm.amount} onChange={e=>setExpenseForm(f=>({...f,amount:e.target.value}))} placeholder="0" />
+          <label htmlFor={expenseDescriptionId} style={LBL}>Kısa açıklama (isteğe bağlı)</label>
+          <input id={expenseDescriptionId} style={INP} type="text" maxLength={120} value={expenseForm.description} onChange={e=>setExpenseForm(f=>({...f,description:e.target.value}))} placeholder="Örn. Bahçıvan" />
           <label style={LBL}>Başlangıç / Gider Tarihi</label>
           <DatePickerField dateLabel="Gider Tarihi" style={INP} type="date" value={expenseForm.expense_date} onChange={e=>setExpenseForm(f=>({...f,expense_date:e.target.value}))} />
           <label style={{ display:"flex", alignItems:"center", gap:9, margin:"4px 0 18px", fontSize:13, fontWeight:750, color:"#374151", cursor:"pointer" }}><input type="checkbox" checked={expenseForm.is_recurring} onChange={e=>setExpenseForm(f=>({...f,is_recurring:e.target.checked}))} /> Her ay otomatik tekrarla</label>
