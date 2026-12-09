@@ -5327,6 +5327,9 @@ function DuzenleSheet({ student, teachers, onClose, onDuzenle, onPreviewProgram 
   });
   const [initialForm] = useState(f);
   const [openedRecordVersion] = useState(student.record_version);
+  const [initialLessonMode] = useState(()=>studentLessonModeLabel(student.lesson_mode) ? student.lesson_mode : "");
+  const [lessonMode,setLessonMode] = useState(initialLessonMode);
+  const lessonModeChanged = lessonMode!==initialLessonMode;
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [saveError, setSaveError] = useState("");
@@ -5377,6 +5380,11 @@ function DuzenleSheet({ student, teachers, onClose, onDuzenle, onPreviewProgram 
       <label style={LBL}>Telefon (WhatsApp)</label>
       <input style={INP} value={f.phone} onChange={e=>s("phone",e.target.value)} placeholder={PHONE_INPUT_PLACEHOLDER} aria-describedby="student-edit-phone-help" type="tel" />
       <PhoneInputHint id="student-edit-phone-help" />
+      <label style={LBL} htmlFor="student-edit-lesson-mode">Ders Türü</label>
+      <select id="student-edit-lesson-mode" style={INP} value={lessonMode} onChange={event=>{setLessonMode(event.target.value);setSaveError("");}}>
+        {!initialLessonMode ? <option value="">Belirtilmemiş</option> : null}
+        {Object.entries(STUDENT_LESSON_MODES).map(([code,label])=><option key={code} value={code}>{label}</option>)}
+      </select>
       <label style={LBL}>4 Ders Ücreti (TL)</label>
       <input style={INP} value={f.ucret} onChange={e=>s("ucret",e.target.value)} placeholder="5600" type="number" />
       <label style={LBL}>Son Zam Tarihi</label>
@@ -5424,12 +5432,20 @@ function DuzenleSheet({ student, teachers, onClose, onDuzenle, onPreviewProgram 
             {preview.result.plan.changes.map(({before,after})=><p key={before.id}>{fmtShort(before.date)} {timeFromISO(before.date)} → {fmtShort(after.date)} {timeFromISO(after.date)}</p>)}
           </div> : <p style={{fontSize:12,color:"#64748b"}}>Yeni programı ve korunacak randevuları kaydetmeden önce kontrol edin.</p>}
         </> : null}
-        <Btn bg="#111" disabled={saving || previewing || !validTeacherChangeDate || (slotsChanged && preview?.key!==formKey)} onClick={async() => {
-          if (!f.name.trim() || !f.teacher_id || savingRef.current) return;
-          if (!validTeacherChangeDate) { setSaveError("Öğretmen değişikliği için bugünden ileri olmayan geçerli bir tarih seçin."); return; }
+        <Btn bg="#111" disabled={saving || previewing || (!lessonModeChanged && (!validTeacherChangeDate || (slotsChanged && preview?.key!==formKey)))} onClick={async() => {
+          if (savingRef.current) return;
+          if (lessonModeChanged) {
+            if (formKey!==programJSON(initialForm)) { setSaveError("Ders türünü diğer bilgilerden ayrı kaydedin. Seçimleriniz formda duruyor."); return; }
+            if (!studentLessonModeLabel(lessonMode)) { setSaveError("Geçerli bir ders türü seçin."); return; }
+          } else {
+            if (!f.name.trim() || !f.teacher_id) return;
+            if (!validTeacherChangeDate) { setSaveError("Öğretmen değişikliği için bugünden ileri olmayan geçerli bir tarih seçin."); return; }
+          }
           savingRef.current = true; setSaving(true); setSaveError("");
           try {
-            const saved = await onDuzenle(student.id, f, studentGenderEditIntent(f,initialForm,openedRecordVersion),{expectedRecordVersion:openedRecordVersion,programPreview:slotsChanged ? preview?.result : null});
+            const saved = lessonModeChanged
+              ? await onDuzenle(student.id,f,null,{expectedRecordVersion:openedRecordVersion,lessonMode})
+              : await onDuzenle(student.id, f, studentGenderEditIntent(f,initialForm,openedRecordVersion),{expectedRecordVersion:openedRecordVersion,programPreview:slotsChanged ? preview?.result : null});
             if (saved?.programChoice) {
               const nextSlots=bookingApplyProgramChoice(f.lessonSlots,saved.programChoice);
               if(!nextSlots) {setSaveError("Seçilen kalıcı saat doğrulanamadı. Güncel kayıttan yeniden deneyin.");return;}
@@ -6521,6 +6537,21 @@ const STUDENT_LESSON_MODES = { physical:"Fiziki", online:"Online" };
 
 function studentLessonModeLabel(value) {
   return typeof value === "string" && Object.hasOwn(STUDENT_LESSON_MODES,value) ? STUDENT_LESSON_MODES[value] : "";
+}
+
+function studentLessonModeAt(student,date,time) {
+  const history=student.lesson_mode_history;
+  if (history==null) return studentLessonModeLabel(student.lesson_mode);
+  if (!Array.isArray(history) || !history.length) return "";
+  const startsAt=calendarWallDate(calendarDayKey(date),time).getTime();
+  if (!Number.isFinite(startsAt)) return "";
+  for (let index=history.length-1;index>=0;index--) {
+    const change=history[index];
+    const changedAt=Date.parse(change?.at);
+    if (!Number.isFinite(changedAt)) return "";
+    if (startsAt>=changedAt) return studentLessonModeLabel(change.to);
+  }
+  return studentLessonModeLabel(history[0].from);
 }
 
 function AddSheet({ teachers, onClose, onAdd }) {
@@ -8664,7 +8695,7 @@ function WeekCal({ students, singleLessons=[], showStudentLessonMode=false, offs
             {group.items.map(item => {
               const colors = itemColors[item.kind] || itemColors.normal;
               const displayName = item.displayName || item.student?.name || "Ders";
-              const lessonMode = showStudentLessonMode && !item.extraLesson ? studentLessonModeLabel(item.student?.lesson_mode) : "";
+              const lessonMode = showStudentLessonMode && item.student && !item.extraLesson ? studentLessonModeAt(item.student,days[item.dayIndex],item.time) : "";
               const timeLabel = lessonMode ? item.time+" · "+lessonMode : item.time;
               const cardLabel = displayName+" · "+timeLabel+(item.subtitle?" · "+item.subtitle:"");
               const compact = item.durationMinutes===30;
@@ -9731,7 +9762,8 @@ function BugünDersleri({ students, creditStudents=students, creditLessons=[], n
         const pendingHomework = pendingHomeworkBefore(student, occurrenceDate, occurrenceRef);
         const actionId = kind === "telafi" ? record.id : lesson.id;
         const actionAvailable = !!actionId && (kind === "telafi" ? student.telafi_records : student.schedule).filter(item=>item.id===actionId).length === 1;
-        const lessonMode = studentLessonModeLabel(student.lesson_mode);
+        const occurrenceTime = kind === "telafi" ? calendarTime(occurrenceDate) : calendarLessonTime(student,lesson);
+        const lessonMode = studentLessonModeAt(student,occurrenceDate,occurrenceTime);
         return (
         <div key={kind+"-"+(lesson?.id || record?.id)} style={{ display:"flex", flexWrap:"wrap", justifyContent:"space-between", alignItems:"center", gap:8, padding:"8px 0", borderBottom:"1px solid #e0f2fe" }}>
           <div onClick={() => kind === "telafi" ? onTelafiClick(student) : onStudentClick(student)} style={{ cursor:"pointer", minWidth:0, overflowWrap:"anywhere", textAlign:"left" }}>
@@ -18900,7 +18932,60 @@ export default function App() {
     restore();window.addEventListener("storage",restore);return ()=>window.removeEventListener("storage",restore);
   },[authSession?.user?.id]);
 
+  const saveStudentLessonMode = async (sid,lessonMode,expectedVersion) => {
+    if (!requireProtectedSources(["students"],"Ders türü düzenleme")) return false;
+    const branchId=currentBranch?.id, actor=programChangeActorRef.current;
+    const generation=protectedDataLoadGenerationRef.current;
+    const current=()=>actor===programChangeActorRef.current && generation===protectedDataLoadGenerationRef.current;
+    const source=students.find(student=>student.id===sid && student.branch_id===branchId);
+    if (!actor || !branchId || !source || !Number.isInteger(expectedVersion) || expectedVersion<0
+      || source.record_version!==expectedVersion || !studentLessonModeLabel(lessonMode)) {
+      pop("Ders türü için öğrenci kaydı doğrulanamadı. Düzenleme penceresini güncel kayıttan açın.",8000);
+      return false;
+    }
+    if (!Object.hasOwn(source,"lesson_mode_history")) {
+      pop("Ders türü düzenlemesi için v332 veritabanı kurulumu gerekiyor.",8000);
+      return false;
+    }
+    if (source.lesson_mode===lessonMode) return true;
+
+    const writeId=uid(), nextVersion=expectedVersion+1;
+    const validRow=row=>row?.id===sid && row.branch_id===branchId && Number.isInteger(row.record_version) && row.record_version>=expectedVersion;
+    const confirmed=row=>{
+      if (!validRow(row) || row.record_version<nextVersion || row.lesson_mode!==lessonMode
+        || (row.record_version===nextVersion && row.last_write_id!==writeId) || !Array.isArray(row.lesson_mode_history)) return false;
+      const change=row.lesson_mode_history.at(-1);
+      return change?.operationId===writeId && change.recordVersion===nextVersion && change.actor===actor
+        && change.from===(source.lesson_mode ?? null) && change.to===lessonMode && Number.isFinite(Date.parse(change.at));
+    };
+
+    return runBranchScopedWrite(async()=>{
+      if (!current()) return false;
+      const result=await timedSingleLessonRequest(()=>supabase.from("students").update({
+        lesson_mode:lessonMode, record_version:nextVersion, last_write_id:writeId,
+        ...(source.program_operation_id ? {program_operation_id:source.program_operation_id} : {}),
+      }).eq("id",sid).eq("branch_id",branchId).eq("record_version",expectedVersion).select("*").single());
+      if (!current()) return false;
+      const verifiedWrite=!result.error && result.data?.record_version===nextVersion && confirmed(result.data);
+      const checked=verifiedWrite ? result : await timedSingleLessonRequest(()=>supabase.from("students").select("*")
+        .eq("id",sid).eq("branch_id",branchId).single());
+      if (!current()) return false;
+      if (!checked.error && validRow(checked.data)) {
+        const saved=checked.data;
+        setStudents(previous=>!current() ? previous : previous.map(student=>student.id===sid && student.branch_id===branchId
+          && student.record_version<=saved.record_version ? saved : student));
+        if (confirmed(saved)) {
+          pop("Ders türü güncellendi");
+          return true;
+        }
+      }
+      pop("Ders türü kaydı doğrulanamadı. Düzenleme penceresini güncel kayıttan yeniden açın.",9000);
+      return false;
+    });
+  };
+
   const handleDuzenle = async (sid, f, genderIntent=null, editOptions={}) => {
+    if (editOptions.lessonMode!==undefined) return saveStudentLessonMode(sid,editOptions.lessonMode,editOptions.expectedRecordVersion);
     if (!requireProtectedSources(["students","teachers"],"Öğrenci düzenleme")) return false;
     const sourceStudent = students.find(s=>s.id===sid);
     const expected=editOptions.expectedRecordVersion ?? genderIntent?.expectedRecordVersion;
