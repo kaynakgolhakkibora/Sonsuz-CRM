@@ -10520,9 +10520,9 @@ async function downloadWeeklyReportPdf(report) {
   const link=document.createElement("a");link.href=url;link.download="Sonsuz-Sanat-Haftalik-Rapor-"+report.weekStart+".pdf";
   document.body.appendChild(link);try { link.click(); } finally { link.remove();setTimeout(()=>URL.revokeObjectURL(url),1500); }
 }
-function WeeklyReportMetrics({data}) {
+function WeeklyReportMetrics({data,fillRow=false}) {
   const revenue=weeklyCurrentRevenueLabel(data.currentRevenueKurus);
-  return <><div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(120px,1fr))",gap:8,marginBottom:10}}>
+  return <><div style={{display:"grid",gridTemplateColumns:fillRow?"repeat(3,minmax(0,1fr))":"repeat(auto-fit,minmax(120px,1fr))",gap:8,marginBottom:10,overflowWrap:fillRow?"anywhere":undefined}}>
     <MiniMetric label="Yapılan Deneme" value={data.trialCompletedCount} tone="info" />
     <MiniMetric label="Yeni Kayıt" value={data.newStudentCount} tone="special" />
     <MiniMetric label="Ayrılan" value={data.leftCount} tone="danger" />
@@ -10559,7 +10559,7 @@ function WeeklyReportsSection({current,reports,onDownload,busyId,error,loading,o
   const [preview,setPreview]=useState(null),[open,setOpen]=useState(false);
   return <div style={{...SECTION,padding:"15px 16px"}}>
     <p style={{margin:"0 0 5px",fontSize:13,fontWeight:700,color:"#111",textAlign:"left",fontFamily:"inherit"}}>Bu Hafta</p>
-    {current?<><p style={{fontSize:12,color:"#64748b",margin:"0 0 12px",textAlign:"left"}}>{weeklyReportLabel(current.weekStart)} · Henüz kapanmadı</p><WeeklyReportMetrics data={current} /></>:<p style={{fontSize:12,color:"#64748b",textAlign:"left"}}>{loading?"Haftalık veriler yükleniyor...":"Haftalık sayılar henüz doğrulanamadı."}</p>}
+    {current?<><p style={{fontSize:12,color:"#64748b",margin:"0 0 12px",textAlign:"left"}}>{weeklyReportLabel(current.weekStart)} · Henüz kapanmadı</p><WeeklyReportMetrics data={current} fillRow /></>:<p style={{fontSize:12,color:"#64748b",textAlign:"left"}}>{loading?"Haftalık veriler yükleniyor...":"Haftalık sayılar henüz doğrulanamadı."}</p>}
     <WeeklyReportNotice error={error} loading={loading} onCheck={onCheck} />
     <button aria-expanded={open} onClick={()=>setOpen(value=>!value)} style={{width:"100%",textAlign:"left",border:0,background:"#f3f4f6",borderRadius:10,padding:11,fontSize:13,fontWeight:700,color:"#111",fontFamily:"inherit"}}>Haftalık Raporlar ({reports.length}) {open?"▴":"▾"}</button>
     {open?<div style={{maxHeight:420,overflowY:"auto",marginTop:10}}>{reports.length?reports.map(report=><div key={report.id} style={{display:"flex",flexWrap:"wrap",justifyContent:"space-between",alignItems:"center",gap:8,padding:"10px 0",borderBottom:"1px solid #f1f5f9"}}>
