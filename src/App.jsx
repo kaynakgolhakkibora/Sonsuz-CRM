@@ -1942,6 +1942,12 @@ function useStudentBooking(options) {
       latest.current.notify('Kayıt kaynağı doğrulanamadı. Kayıt sonucunu üstteki uyarıdan kontrol edin.',9000);
       return false;
     }
+    const expectedLessonMode=x.params.p_student?.lesson_mode;
+    if(x.kind==='enroll' && expectedLessonMode!==undefined && data.lesson_mode!==expectedLessonMode) {
+      persist({...x,state:'conflict'});
+      latest.current.notify('Ders türü doğrulanamadı. Kayıt sonucunu üstteki uyarıdan kontrol edin.',9000);
+      return false;
+    }
     latest.current.onSaved(data,x.kind);persist(null,x.operationId);return data;
   };
   const execute=async(x,scope)=>{
@@ -1985,7 +1991,7 @@ function useStudentBooking(options) {
     if(!choices || !current(scope))return false;
     if(choices.programChoice)return choices;
     const operationId=uid(),params=draft.kind==='enroll'
-      ? {p_student:{...draft.student,registration_source:draft.registrationSource},p_overrides:choices,p_operation_id:operationId}
+      ? {p_student:{...draft.student,registration_source:draft.registrationSource,lesson_mode:draft.lessonMode},p_overrides:choices,p_operation_id:operationId}
       : {...draft.params,p_overrides:choices,p_operation_id:operationId};
     const request=draft.kind==='enroll'?{student:params.p_student,overrides:choices}:{studentId:params.p_student_id,branchId:params.p_branch_id,expectedRecordVersion:params.p_expected_record_version,totalCount:params.p_total_count,periodCount:params.p_period_count,plannedLessons:params.p_planned_lessons,overrides:choices};
     const x={actor:p.actor,branch:p.branch,studentId:draft.student.id,operationId,kind:draft.kind,params,request,state:'writing',createdAt:new Date().toISOString()};
@@ -6511,10 +6517,16 @@ function isRegistrationSource(value) {
   return typeof value === "string" && Object.hasOwn(REGISTRATION_SOURCES,value);
 }
 
+const STUDENT_LESSON_MODES = { physical:"Fiziki", online:"Online" };
+
+function studentLessonModeLabel(value) {
+  return typeof value === "string" && Object.hasOwn(STUDENT_LESSON_MODES,value) ? STUDENT_LESSON_MODES[value] : "";
+}
+
 function AddSheet({ teachers, onClose, onAdd }) {
   const todayISO = turkeyDateKey();
   const firstTeacher = teachers.find(t => t.active);
-  const [f, setF] = useState({ name:"", teacher_id:firstTeacher?.id || "", phone:"", veli_adi:"", student_gender:"", guardian_gender:"", dogum_tarihi:"", lesson_start_date:todayISO, registration_source:"", instrument:"Davul", lessonDuration:45, lessonSlots:[{ day:"Pazartesi", time:"15:00" }], count:4, firstDate:todayISO, ucret:"", last_raise_date:"" });
+  const [f, setF] = useState({ name:"", teacher_id:firstTeacher?.id || "", phone:"", veli_adi:"", student_gender:"", guardian_gender:"", dogum_tarihi:"", lesson_start_date:todayISO, registration_source:"", lesson_mode:"physical", instrument:"Davul", lessonDuration:45, lessonSlots:[{ day:"Pazartesi", time:"15:00" }], count:4, firstDate:todayISO, ucret:"", last_raise_date:"" });
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const [saveError, setSaveError] = useState("");
@@ -6565,6 +6577,10 @@ function AddSheet({ teachers, onClose, onAdd }) {
       <label style={LBL}>Enstrüman</label>
       <select style={INP} value={f.instrument} onChange={e=>s("instrument",e.target.value)}>
         {INSTRUMENTS.map(i=><option key={i}>{i}</option>)}
+      </select>
+      <label style={LBL} htmlFor="student-lesson-mode">Ders Türü</label>
+      <select id="student-lesson-mode" style={INP} value={f.lesson_mode} onChange={e=>s("lesson_mode",e.target.value)}>
+        {Object.entries(STUDENT_LESSON_MODES).map(([code,label])=><option key={code} value={code}>{label}</option>)}
       </select>
       <label style={LBL}>Ders Süresi</label>
       <select style={INP} value={f.lessonDuration} onChange={e=>s("lessonDuration",parseInt(e.target.value)||45)}>
@@ -8074,7 +8090,7 @@ function TeacherCalendarPanel({students,teachers,singleLessons,branchId,branchNa
   return <>
     <style>{`.crm-calendar-teacher-choice{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;font-weight:700;color:#716b7e}.crm-calendar-teacher-choice select{box-sizing:border-box;min-width:0;max-width:230px;border:1px solid #ded6ec;border-radius:12px;padding:10px 12px;background:#fff;color:#292438;font-family:inherit;font-size:13px;font-weight:700}@media(max-width:760px){.crm-primary.crm-calendar-availability{width:auto;height:auto;padding:10px 14px;font-size:13px}.crm-primary.crm-calendar-availability:after{content:none}}@media(max-width:700px){#crm-calendar-header-actions{width:100%}.crm-calendar-teacher-choice{width:100%}.crm-calendar-teacher-choice select{flex:1;max-width:none}}`}</style>
     {headerHost?createPortal(controls,headerHost):<div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:14}}>{controls}</div>}
-    {teacher ? <WeekCal key={"week:"+selectionKey} students={students} singleLessons={singleLessons} offset={offset} setOffset={setOffset} onStudentClick={onStudentClick} onSingleLessonClick={onSingleLessonClick} onExtraLessonClick={onExtraLessonClick} calendarTeacher={teacher} calendarTeachers={teachers} calendarMoveReadScope={calendarMoveReadScope} availabilityOpen={availabilityOpen && availabilityScope===selectionKey} onAvailabilityClose={onAvailabilityClose} /> : <p role="status" style={{padding:16,color:"#716b7e"}}>{branchDataReady ? "Takvimi görüntülemek için aktif bir öğretmen gerekli." : "Takvim verileri seçili şubeyle henüz doğrulanamadı."}</p>}
+    {teacher ? <WeekCal key={"week:"+selectionKey} students={students} singleLessons={singleLessons} showStudentLessonMode offset={offset} setOffset={setOffset} onStudentClick={onStudentClick} onSingleLessonClick={onSingleLessonClick} onExtraLessonClick={onExtraLessonClick} calendarTeacher={teacher} calendarTeachers={teachers} calendarMoveReadScope={calendarMoveReadScope} availabilityOpen={availabilityOpen && availabilityScope===selectionKey} onAvailabilityClose={onAvailabilityClose} /> : <p role="status" style={{padding:16,color:"#716b7e"}}>{branchDataReady ? "Takvimi görüntülemek için aktif bir öğretmen gerekli." : "Takvim verileri seçili şubeyle henüz doğrulanamadı."}</p>}
     {teacher && programReady && programScope===selectionKey ? <CalendarProgramSheet key={"program:"+selectionKey} students={students} branchId={branchId} branchName={branchName} calendarTeacher={teacher} calendarTeachers={teachers} closureControl={programClosureControl} onClose={()=>setProgramScope(null)} />:null}
   </>;
 }
@@ -8301,7 +8317,7 @@ function useWeeklyShiftCalendar(students, scope, offset) {
   return {state,shifts,pendingStudents,retry:()=>setRetry(value=>value+1)};
 }
 
-function WeekCal({ students, singleLessons=[], offset, setOffset, onStudentClick, onSingleLessonClick=()=>{}, onExtraLessonClick=()=>{}, teacherName = "", calendarTeacher=null, calendarTeachers=[], calendarMoveReadScope=null, availabilityOpen=false, onAvailabilityClose=()=>{} }) {
+function WeekCal({ students, singleLessons=[], showStudentLessonMode=false, offset, setOffset, onStudentClick, onSingleLessonClick=()=>{}, onExtraLessonClick=()=>{}, teacherName = "", calendarTeacher=null, calendarTeachers=[], calendarMoveReadScope=null, availabilityOpen=false, onAvailabilityClose=()=>{} }) {
   students = students.filter(student=>!isStudentDeleted(student));
   const ownerFor=(student,date=null,item=null)=>calendarTeacherOwner(calendarTeacherReference(student,date,item),calendarTeachers);
   const moveRequests = calendarMoveReadRequests(students,calendarMoveReadScope,offset).filter(request=>{
@@ -8582,12 +8598,15 @@ function WeekCal({ students, singleLessons=[], offset, setOffset, onStudentClick
         .week-calendar-v66 { overflow:hidden; background:#fff; border:1px solid #e5e7eb; border-radius:14px; }
         .week-calendar-v66-grid { display:grid; grid-template-columns:48px repeat(7,minmax(0,1fr)); grid-template-rows:48px repeat(${rowCount},14px); width:100%; min-width:0; position:relative; }
         .week-calendar-v66-event { min-width:0; height:100%; border:0; border-left:4px solid; border-radius:7px; padding:3px 5px; color:#fff; font-family:inherit; text-align:left; overflow:hidden; cursor:pointer; display:flex; flex-direction:column; justify-content:center; align-items:flex-start; gap:3px; }
-        .week-calendar-v66-name,.week-calendar-v66-time,.week-calendar-v66-meta { display:block; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .week-calendar-v66-name,.week-calendar-v66-time,.week-calendar-v66-meta,.week-calendar-v66-mode { display:block; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
         .week-calendar-v66-name { font-size:10px; line-height:1.05; font-weight:800; letter-spacing:-.1px; }
         .week-calendar-v66-time { font-size:9px; line-height:1; font-weight:700; font-variant-numeric:tabular-nums; }
         .week-calendar-v66-meta { font-size:7px; line-height:1; font-weight:750; opacity:.9; }
         .week-calendar-v66-event-compact { padding:1px 4px; gap:1px; }
         .week-calendar-v66-event-compact .week-calendar-v66-name { font-size:9px; line-height:1; }
+        .week-calendar-v66-event-mode { padding-inline:2px; }
+        .week-calendar-v66-event-mode.week-calendar-v66-event-compact { padding-block:0; gap:0; }
+        .week-calendar-v66-event-mode.week-calendar-v66-event-compact .week-calendar-v66-time,.week-calendar-v66-mode { font-size:8px; line-height:1; font-weight:700; }
         .week-calendar-v66-compact-line { display:block; width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:6.5px; line-height:1; font-weight:750; letter-spacing:-.12px; font-variant-numeric:tabular-nums; }
         .week-calendar-v66-scroll-hint { display:none; }
         .week-calendar-v66:focus-visible { outline:2px solid #7c3aed; outline-offset:3px; }
@@ -8604,6 +8623,9 @@ function WeekCal({ students, singleLessons=[], offset, setOffset, onStudentClick
           .week-calendar-v66-meta { font-size:10px; line-height:1.15; }
           .week-calendar-v66-event-compact { padding:2px 4px; gap:2px; }
           .week-calendar-v66-event-compact .week-calendar-v66-name { font-size:12px; line-height:1.15; -webkit-line-clamp:1; }
+          .week-calendar-v66-event-mode { padding-inline:3px; }
+          .week-calendar-v66-event-mode.week-calendar-v66-event-compact { padding-block:2px; gap:1px; }
+          .week-calendar-v66-event-mode.week-calendar-v66-event-compact .week-calendar-v66-time,.week-calendar-v66-mode { font-size:10px; line-height:1.15; }
           .week-calendar-v66-compact-line { font-size:10px; line-height:1.15; white-space:normal; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; }
         }
       `}</style>
@@ -8642,16 +8664,20 @@ function WeekCal({ students, singleLessons=[], offset, setOffset, onStudentClick
             {group.items.map(item => {
               const colors = itemColors[item.kind] || itemColors.normal;
               const displayName = item.displayName || item.student?.name || "Ders";
+              const lessonMode = showStudentLessonMode && !item.extraLesson ? studentLessonModeLabel(item.student?.lesson_mode) : "";
+              const timeLabel = lessonMode ? item.time+" · "+lessonMode : item.time;
+              const cardLabel = displayName+" · "+timeLabel+(item.subtitle?" · "+item.subtitle:"");
               const compact = item.durationMinutes===30;
               const compactSpecialLessonLine = compact && (item.singleLesson || item.extraLesson)
                 ? item.singleLesson
                   ? item.time+" · "+(isTrialSingleLesson(item.singleLesson)?"Deneme":singleLessonTypeLabel(item.singleLesson))+" · "+(item.singleLesson.lesson_mode==="online"?"Online":"Fiziki")
                   : item.time+" · Ek Ders · "+ekDersTypeLabel(item.extraLesson.type)
                 : "";
-              return <button key={item.key} className={"week-calendar-v66-event"+(compact?" week-calendar-v66-event-compact":"")} onClick={()=>item.singleLesson?onSingleLessonClick(item.singleLesson):item.extraLesson?onExtraLessonClick(item.student,item.extraLesson):onStudentClick(item.student)} style={{ flex:1, background:colors.background, borderLeftColor:colors.border, opacity:colors.opacity }} aria-label={displayName+" · "+item.time+(item.subtitle?" · "+item.subtitle:"")}>
+              return <button key={item.key} className={"week-calendar-v66-event"+(compact?" week-calendar-v66-event-compact":"")+(lessonMode?" week-calendar-v66-event-mode":"")} onClick={()=>item.singleLesson?onSingleLessonClick(item.singleLesson):item.extraLesson?onExtraLessonClick(item.student,item.extraLesson):onStudentClick(item.student)} style={{ flex:1, background:colors.background, borderLeftColor:colors.border, opacity:colors.opacity }} aria-label={cardLabel} title={lessonMode ? cardLabel : undefined}>
                 <span className="week-calendar-v66-name" style={{ fontSize:displayName.length>16?8:displayName.length>12?9:undefined }}>{displayName}</span>
                 {compactSpecialLessonLine ? <span className="week-calendar-v66-compact-line">{compactSpecialLessonLine}</span> : <>
                   <span className="week-calendar-v66-time">{item.time}</span>
+                  {lessonMode ? <span className="week-calendar-v66-mode">{lessonMode}</span> : null}
                   {item.singleLesson || item.extraLesson ? <span className="week-calendar-v66-meta">{item.subtitle}</span> : null}
                 </>}
               </button>;
@@ -9705,11 +9731,12 @@ function BugünDersleri({ students, creditStudents=students, creditLessons=[], n
         const pendingHomework = pendingHomeworkBefore(student, occurrenceDate, occurrenceRef);
         const actionId = kind === "telafi" ? record.id : lesson.id;
         const actionAvailable = !!actionId && (kind === "telafi" ? student.telafi_records : student.schedule).filter(item=>item.id===actionId).length === 1;
+        const lessonMode = studentLessonModeLabel(student.lesson_mode);
         return (
         <div key={kind+"-"+(lesson?.id || record?.id)} style={{ display:"flex", flexWrap:"wrap", justifyContent:"space-between", alignItems:"center", gap:8, padding:"8px 0", borderBottom:"1px solid #e0f2fe" }}>
           <div onClick={() => kind === "telafi" ? onTelafiClick(student) : onStudentClick(student)} style={{ cursor:"pointer", minWidth:0, overflowWrap:"anywhere", textAlign:"left" }}>
             <p style={{ margin:0, fontWeight:700, fontSize:14, color:"#111" }}>{student.name}{overdueStudentIds.has(student.id) ? <span style={{ display:"inline-block", marginLeft:8, verticalAlign:"middle" }}><Pill label="Geciken ödeme" bg="#ffe4e6" color="#be123c" /></span> : null}</p>
-            <p style={{ margin:"2px 0 0", fontSize:12, color:kind==="telafi"?"#7e22ce":"#0369a1", fontWeight:kind==="telafi"?700:400 }}>{time} · {student.instrument}{kind === "telafi" ? " · Telafi dersi" : ""}</p>
+            <p style={{ margin:"2px 0 0", fontSize:12, color:kind==="telafi"?"#7e22ce":"#0369a1", fontWeight:kind==="telafi"?700:400 }}>{time} · {student.instrument}{kind === "telafi" ? " · Telafi dersi" : ""}{lessonMode ? " · "+lessonMode : ""}</p>
             <p style={{ margin:"2px 0 0", fontSize:11, color:sent?"#059669":"#64748b", fontWeight:700 }}>{sent ? "Hatırlatma gönderildi" : "Hatırlatma bekliyor"}</p>
             {pendingHomework ? <p style={{ margin:"3px 0 0", fontSize:11, color:"#b45309", fontWeight:800 }}>● Ödev kontrolü var</p> : null}
           </div>
@@ -18095,6 +18122,7 @@ export default function App() {
     if (!validStudentGenderChanges(genderChanges)) { pop("Öğrenci ve veli cinsiyeti için seçim yapın; bilgi yoksa Belirtilmedi seçebilirsiniz.",6000); return null; }
     if (!isValidLocalDateInput(f.firstDate)) { pop("Geçerli bir İlk Ders Tarihi seçin; öğrenci kaydı gönderilmedi.",7000); return null; }
     if (!isRegistrationSource(f.registration_source)) { pop("Geçerli bir kayıt kaynağı seçin.",7000); return null; }
+    if (!studentLessonModeLabel(f.lesson_mode)) { pop("Geçerli bir ders türü seçin.",7000); return null; }
     const from = new Date(f.firstDate+"T12:00:00");
     const slots = normalizeSlots(f.lessonSlots);
     const packageLessonCount = Math.max(1, parseInt(f.count)||PAYMENT_PACK_SIZE);
@@ -18108,7 +18136,7 @@ export default function App() {
       schedule: buildScheduleSlots(slots, packageLessonCount, from, f.lessonDuration), ek_dersler: [],
     };
     const payload={...studentPayload(newStudent,1,uid()),...genderChanges};
-    return booking.start({kind:'enroll',student:payload,registrationSource:f.registration_source,lessons:payload.schedule,expectedVersion:null});
+    return booking.start({kind:'enroll',student:payload,registrationSource:f.registration_source,lessonMode:f.lesson_mode,lessons:payload.schedule,expectedVersion:null});
   };
 
   const handleCommunicationMessage = async (student, text, successText) => {
