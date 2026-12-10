@@ -10670,7 +10670,139 @@ function studentWasActiveAt(student,cutoff) {
   return !student.frozen && !isStudentDeleted(student);
 }
 
-function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth, branch, singleLessons=[], withdrawnNewRegistrationIds=new Set()) {
+const monthlyLifecycleUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const monthlyLifecycleEventKey = (studentId,eventId) => JSON.stringify([studentId,eventId]);
+
+function validMonthlyLifecycleState(row,branchId) {
+  return row?.branch_id === branchId && monthlyLifecycleUuid.test(row.student_id)
+    && monthlyLifecycleUuid.test(row.event_id) && monthlyLifecycleUuid.test(row.operation_id)
+    && ["frozen","left"].includes(row.event_type) && isMonthlyLifecycleEventDate(row.event_at)
+    && typeof row.excluded === "boolean"
+    && Number.isSafeInteger(row.record_version) && row.record_version >= 0
+    && typeof row.created_at === "string" && Number.isFinite(Date.parse(row.created_at));
+}
+
+async function readMonthlyLifecycleReportStates(branchId,cutoff=null) {
+  const { data,error } = await timedSingleLessonRequest(()=>supabase.rpc("get_monthly_lifecycle_report_states",{
+    p_branch_id:branchId, p_until:cutoff,
+  }));
+  if (error || data?.branch_id !== branchId || !Array.isArray(data.states)) throw new Error("MONTHLY_LIFECYCLE_REPORT_UNVERIFIED");
+  const states = new Map();
+  for (const row of data.states) {
+    if (!validMonthlyLifecycleState(row,branchId) || (cutoff && Date.parse(row.created_at) >= Date.parse(cutoff))) {
+      throw new Error("MONTHLY_LIFECYCLE_REPORT_INVALID_STATE");
+    }
+    const key = monthlyLifecycleEventKey(row.student_id,row.event_id);
+    if (states.has(key)) throw new Error("MONTHLY_LIFECYCLE_REPORT_DUPLICATE_STATE");
+    states.set(key,row);
+  }
+  return states;
+}
+
+function useMonthlyLifecycleReport({actorId,branchId,generationRef,enabled,runWrite,notify}) {
+  const scopeRef = useRef(null);
+  const taskRef = useRef(null);
+  const [view,setView] = useState(null);
+  const generation = generationRef.current;
+  const scopeKey = JSON.stringify([actorId,branchId,generation,enabled]);
+  if (scopeRef.current?.key !== scopeKey) scopeRef.current = { key:scopeKey };
+  const scope = scopeRef.current;
+  const activeView = view?.scope === scope ? view : null;
+  const storageKey = `sonsuz_crm_monthly_lifecycle_intent_v1:${actorId}:${branchId}`;
+
+  const execute = async (row=null,retryWrite=false) => {
+    if (!enabled || scopeRef.current !== scope || generationRef.current !== generation || taskRef.current === scope) return;
+    if (row && (!activeView?.states || !monthlyLifecycleUuid.test(row.eventId))) return;
+    taskRef.current = scope;
+    const current = () => scopeRef.current === scope && generationRef.current === generation;
+    const update = patch => {
+      if (current()) setView(previous=>({ ...(previous?.scope === scope ? previous : {}), scope, ...patch }));
+    };
+    const old = row && activeView?.states?.get(monthlyLifecycleEventKey(row.studentId,row.eventId));
+    const receiptMatches = (receipt,request) => validMonthlyLifecycleState(receipt,branchId)
+      && receipt.operation_id === request.p_operation_id && receipt.student_id === request.p_student_id
+      && receipt.event_id === request.p_event_id && receipt.event_type === request.p_event_type
+      && receipt.event_at === request.p_event_at && receipt.excluded === request.p_excluded
+      && receipt.record_version === request.p_expected_record_version+1;
+    let request = null;
+    let confirmed = null;
+    let rejected = false;
+    let notSent = false;
+    let validPending = false;
+    update({ busyKey:row?.key || "reading", error:"" });
+    try {
+      request = JSON.parse(sessionStorage.getItem(storageKey) || "null");
+      if (request && (request.p_branch_id !== branchId || !monthlyLifecycleUuid.test(request.p_student_id)
+        || !monthlyLifecycleUuid.test(request.p_operation_id) || !monthlyLifecycleUuid.test(request.p_event_id)
+        || !["frozen","left"].includes(request.p_event_type) || !isMonthlyLifecycleEventDate(request.p_event_at)
+        || !Number.isSafeInteger(request.p_expected_record_version) || request.p_expected_record_version < -1
+        || typeof request.p_excluded !== "boolean")) {
+        throw new Error("MONTHLY_LIFECYCLE_REPORT_INVALID_INTENT");
+      }
+      const newRequest = !!row && !request;
+      if (newRequest) {
+        if ((old?.excluded === true) !== row.excluded || (old && (old.event_type !== row.eventType || old.event_at !== row.eventAt))) {
+          update({ error:"Rapor tercihi değişti. Listeyi yeniden kontrol edin." });
+          return;
+        }
+        request = { p_branch_id:branchId, p_student_id:row.studentId, p_event_id:row.eventId,
+          p_event_type:row.eventType, p_event_at:row.eventAt, p_expected_record_version:old?.record_version ?? -1,
+          p_excluded:!row.excluded, p_operation_id:crypto.randomUUID() };
+        sessionStorage.setItem(storageKey,JSON.stringify(request));
+      }
+      validPending = !!request;
+      if (request && (newRequest || retryWrite)) {
+        let sent = false;
+        try {
+          const { data,error } = await runWrite(()=> {
+            sent = true;
+            return timedSingleLessonRequest(()=>supabase.rpc("set_monthly_lifecycle_report_state",request));
+          });
+          if (!error && receiptMatches(data,request)) confirmed = data;
+          rejected = ["22023","42501","40001","PT409","P0001","P0002","PGRST202","42883"].includes(error?.code);
+        } catch {
+          notSent = newRequest && !sent;
+          rejected = notSent;
+        }
+      }
+      if (!current()) return;
+      if (request && !confirmed && !notSent) {
+        const result = await timedSingleLessonRequest(()=>supabase.from("monthly_lifecycle_report_operations")
+          .select("operation_id,student_id,branch_id,event_id,event_type,event_at,excluded,record_version,created_at")
+          .eq("branch_id",branchId).eq("operation_id",request.p_operation_id).maybeSingle());
+        if (result.error || (result.data && !receiptMatches(result.data,request))) {
+          rejected = false;
+          throw new Error("MONTHLY_LIFECYCLE_REPORT_UNVERIFIED_RECEIPT");
+        }
+        confirmed = result.data;
+      }
+      if (!current()) return;
+      if (request && (confirmed || rejected)) sessionStorage.removeItem(storageKey);
+      const states = await readMonthlyLifecycleReportStates(branchId);
+      if (!current()) return;
+      const pending = !!request && !confirmed && !rejected;
+      const error = pending ? "İşlem henüz doğrulanamadı. Önce sonucu kontrol edin."
+        : rejected && !confirmed ? "Rapor tercihi kaydedilmedi. Güncel listeyi kontrol edin." : "";
+      update({ states, pending, error });
+      if (confirmed) notify(confirmed.excluded ? "İşlem aylık rapordan çıkarıldı" : "İşlem aylık rapora geri alındı");
+    } catch {
+      update({ states:null, pending:validPending && !confirmed && !rejected,
+        error:confirmed ? "Tercih kaydedildi. Listeyi yeniden kontrol edin." : "Aylık rapor tercihleri doğrulanamadı. Yeniden kontrol edin." });
+    } finally {
+      if (taskRef.current === scope) taskRef.current = null;
+      update({ busyKey:"" });
+    }
+  };
+
+  useEffect(()=>{ if (enabled) void execute(); },[scope,enabled]);
+  return { states:activeView?.states, ready:!!activeView?.states && !activeView.pending,
+    error:activeView?.error || "", busyKey:activeView?.busyKey || "",
+    onToggle:enabled && !activeView?.pending ? row=>execute(row) : undefined,
+    onRetry:enabled ? ()=>execute() : undefined,
+    onRetryWrite:enabled && activeView?.pending ? ()=>execute(null,true) : undefined };
+}
+
+function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth, branch, singleLessons=[], withdrawnNewRegistrationIds=new Set(), lifecycleReportStates=new Map()) {
   const payments = [];
   const normalLessons = [];
   const noShows = [];
@@ -10683,8 +10815,7 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
   const lessonScores = [];
   const periodEvaluations = [];
   const pieces = [];
-  const frozenIds = new Set();
-  const leftIds = new Set();
+  const { frozenCount,leftCount } = monthlyLifecycleSummary(students,targetMonth,lifecycleReportStates);
   const teacherCounts = {};
   const monthEnd = new Date(targetMonth.getFullYear(),targetMonth.getMonth()+1,0,23,59,59,999);
 
@@ -10727,12 +10858,6 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
       if (extra.status !== "done" || !inMonth(extra.date,targetMonth)) return;
       extraLessons.push(extra);
       addTeacherLesson(teacherForDate(student,extra.date,extra));
-    });
-
-    (student.status_history || []).forEach(event => {
-      if (!inMonth(event.at,targetMonth)) return;
-      if (event.type === "frozen") frozenIds.add(student.id);
-      if (event.type === "left") leftIds.add(student.id);
     });
 
     (student.package_summary_logs || []).forEach(log => {
@@ -10792,8 +10917,8 @@ function buildMonthlyInstitutionReport(students, teachers, expenses, targetMonth
     activeStudentCount:activeStudents.length,
     newStudentCount:newStudents.length,
     ...(newRegistrationSourceCounts && { newRegistrationSourceCounts }),
-    frozenCount:frozenIds.size,
-    leftCount:leftIds.size,
+    frozenCount,
+    leftCount,
     normalLessonCount:normalLessons.length,
     makeupCreatedCount:createdMakeups.length,
     makeupCompletedCount:completedMakeups.length,
@@ -11131,7 +11256,91 @@ function MonthlyReportsArchive({ reports, onDownload, downloadingId }) {
   </div>;
 }
 
-function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMonthlyReportDownload, downloadingReportId, onTeacherAdd, onTeacherToggle, newRegistrationReportStates={}, newRegistrationReportStateReady=false, newRegistrationReportStateError="", newRegistrationReportBusyId="", onNewRegistrationReportToggle, onNewRegistrationReportRetry }) {
+function isMonthlyLifecycleEventDate(value) {
+  if (typeof value !== "string" || value.trim() !== value || !isValidLocalDateInput(value.slice(0, 10))) return false;
+  if (value.length === 10) return true;
+  return /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,6})?(?:Z|[+-](?:0\d|1[0-5]):[0-5]\d)$/.test(value)
+    && Number.isFinite(new Date(value).getTime());
+}
+
+function monthlyLifecycleSummary(students, targetMonth, states = new Map()) {
+  const frozenRows = [];
+  const leftRows = [];
+  const frozenStudents = new Set();
+  const leftStudents = new Set();
+
+  for (const student of students || []) {
+    const history = Array.isArray(student.status_history) ? student.status_history : [];
+    const eventIdCounts = new Map();
+    for (const event of history) {
+      if (typeof event?.id !== "string") continue;
+      const id = event.id.trim().toLowerCase();
+      eventIdCounts.set(id, (eventIdCounts.get(id) || 0) + 1);
+    }
+
+    for (const [index, event] of history.entries()) {
+      if ((event?.type !== "frozen" && event?.type !== "left") || !inMonth(event.at, targetMonth)) continue;
+      const candidateId = typeof event.id === "string" && event.id.length === 36
+        && monthlyLifecycleUuid.test(event.id)
+        && eventIdCounts.get(event.id) === 1 && isMonthlyLifecycleEventDate(event.at) ? event.id : null;
+      const key = JSON.stringify([student.id, candidateId || index]);
+      const state = candidateId ? states.get(key) : null;
+      const stateMatches = state?.student_id === student.id && state?.event_id === candidateId
+        && state?.event_type === event.type && state?.event_at === event.at;
+      const eventId = !state || stateMatches ? candidateId : null;
+      const excluded = stateMatches && state.excluded === true;
+      const rows = event.type === "frozen" ? frozenRows : leftRows;
+      const countedStudents = event.type === "frozen" ? frozenStudents : leftStudents;
+
+      rows.push({ key, studentId:student.id, name:student.name, eventId, eventType:event.type, eventAt:event.at, excluded });
+      if (!excluded) countedStudents.add(student.id);
+    }
+  }
+
+  const mostRecentFirst = (first, second) => new Date(second.eventAt) - new Date(first.eventAt);
+  frozenRows.sort(mostRecentFirst);
+  leftRows.sort(mostRecentFirst);
+  return { frozenCount:frozenStudents.size, leftCount:leftStudents.size, frozenRows, leftRows };
+}
+
+function MonthlyLifecycleReportNotice({ report }) {
+  if (report.ready && !report.error && !report.archiveError) return null;
+  const message = report.error || (!report.ready ? "Aylık dondurma ve ayrılma sayımı doğrulanıyor." : report.archiveError);
+  return <div role={report.error || report.archiveError ? "alert" : "status"} style={{ marginBottom:14, padding:"9px 10px", borderRadius:10, background:"#fff7ed", border:"1px solid #fdba74" }}>
+    <p style={{ margin:0, color:"#9a3412", fontSize:12, fontWeight:700 }}>{message}</p>
+    {report.archiveError && message !== report.archiveError ? <p style={{ margin:"6px 0 0", color:"#9a3412", fontSize:12, fontWeight:700 }}>{report.archiveError}</p> : null}
+    {(report.onRetry || report.onRetryWrite) && (report.error || report.archiveError) ? <div style={{ display:"flex", flexWrap:"wrap", gap:8, marginTop:7 }}>
+      {report.onRetry ? <button type="button" onClick={report.onRetry} disabled={!!report.busyKey} style={{ border:0, borderRadius:8, padding:"6px 9px", background:"#ea580c", color:"#fff", fontSize:11, fontWeight:800 }}>Yeniden Kontrol Et</button> : null}
+      {report.onRetryWrite ? <button type="button" onClick={report.onRetryWrite} disabled={!!report.busyKey} style={{ border:0, borderRadius:8, padding:"6px 9px", background:"#ea580c", color:"#fff", fontSize:11, fontWeight:800 }}>Bekleyen işlemi yeniden dene</button> : null}
+    </div> : null}
+  </div>;
+}
+
+function MonthlyLifecycleReportList({ title, emptyText, rows, report }) {
+  return <div style={{ ...SECTION, padding:"15px 16px" }}>
+    <AçılırBugünBölümü title={title} color="#111">
+      {!report.ready ? <p style={{ margin:0, color:"#64748b", fontSize:13 }}>Liste, rapor tercihleri doğrulandıktan sonra gösterilir.</p> :
+        rows.length === 0 ? <p style={{ margin:0, color:"#aaa", fontSize:13 }}>{emptyText}</p> :
+        <ul style={{ margin:0, padding:0, listStyle:"none" }}>{rows.map(row => {
+          const busy = report.busyKey === row.key;
+          const disabled = !!report.busyKey || !report.onToggle;
+          const date = /^\d{4}-\d{2}-\d{2}$/.test(row.eventAt) ? row.eventAt+"T12:00:00" : row.eventAt;
+          const note = row.excluded ? "Rapor dışında" : !row.eventId ? "Kaynak kayıt doğrulanamadı" : "";
+          return <li key={row.key} style={{ display:"grid", gridTemplateColumns:"minmax(0,1fr) auto", gap:10, alignItems:"center", padding:"7px 0", borderBottom:"1px solid #f1f5f9" }}>
+            <div style={{ minWidth:0, overflowWrap:"anywhere" }}>
+              <strong style={{ display:"block", fontSize:13, textDecoration:row.excluded ? "line-through" : "none" }}>{row.name}</strong>
+              <span style={{ fontSize:12, color:"#64748b" }}>{fmtMed(date)}{note ? " · "+note : ""}</span>
+            </div>
+            {row.eventId ? <button type="button" disabled={disabled} onClick={()=>report.onToggle(row)} style={{ border:0, borderRadius:8, minHeight:44, padding:"6px 9px", background:row.excluded ? "#dcfce7" : "#fff7ed", color:row.excluded ? "#166534" : "#9a3412", fontSize:11, fontWeight:850, cursor:disabled ? "default" : "pointer", opacity:disabled ? 0.65 : 1 }}>
+              {busy ? "Kaydediliyor…" : row.excluded ? "Geri Al" : "Rapordan çıkar"}
+            </button> : null}
+          </li>;
+        })}</ul>}
+    </AçılırBugünBölümü>
+  </div>;
+}
+
+function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMonthlyReportDownload, downloadingReportId, onTeacherAdd, onTeacherToggle, newRegistrationReportStates={}, newRegistrationReportStateReady=false, newRegistrationReportStateError="", newRegistrationReportBusyId="", onNewRegistrationReportToggle, onNewRegistrationReportRetry, lifecycleReport={} }) {
   const [ayOffset, setAyOffset] = useState(0);
   const [yeniOgretmen, setYeniOgretmen] = useState("");
   const simdi = new Date();
@@ -11139,8 +11348,7 @@ function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMon
   const ayAdi = hedefAy.toLocaleDateString("tr-TR", { month:"long", year:"numeric" });
   const yapilanDersler = [];
   const ayOdemeleri = [];
-  const donduranIds = new Set();
-  const ayrilanIds = new Set();
+  const lifecycle = monthlyLifecycleSummary(students, hedefAy, lifecycleReport.states);
 
   students.forEach(student => {
     (student.schedule || []).forEach(lesson => {
@@ -11163,11 +11371,6 @@ function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMon
       if (!inMonth(payment.tarih, hedefAy)) return;
       const tutar = typeof payment.tutar === "number" ? payment.tutar : (student.ucret || 0);
       ayOdemeleri.push({ ...payment, tutar, student:student.name });
-    });
-    (student.status_history || []).forEach(event => {
-      if (!inMonth(event.at, hedefAy)) return;
-      if (event.type === "frozen") donduranIds.add(student.id);
-      if (event.type === "left") ayrilanIds.add(student.id);
     });
   });
 
@@ -11215,8 +11418,8 @@ function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMon
         <MiniMetric label="Yapılan Ders" value={totalLessonCount} tone="info" />
         <MiniMetric label="Ciro" value={toplamGelir.toLocaleString("tr-TR")+" TL"} tone="good" />
         <MiniMetric label="Yeni Kayıt" value={newRegistrationReportStateReady ? raporaDahilYeniKayitlar.length : "—"} tone="special" />
-        <MiniMetric label="Donduran" value={lifecycleKnown ? donduranIds.size : "—"} tone="warn" />
-        <MiniMetric label="Ayrılan" value={lifecycleKnown ? ayrilanIds.size : "—"} tone="danger" />
+        <MiniMetric label="Donduran" value={lifecycleKnown && lifecycleReport.ready ? lifecycle.frozenCount : "—"} tone="warn" />
+        <MiniMetric label="Ayrılan" value={lifecycleKnown && lifecycleReport.ready ? lifecycle.leftCount : "—"} tone="danger" />
         <style>{`
           .crm-monthly-summary-metrics > div { display:flex; flex-direction:column; }
           .crm-monthly-summary-metrics > div > p:first-child { min-height:21px; }
@@ -11258,6 +11461,12 @@ function AylikOzet({ students, teachers, singleLessons=[], monthlyReports, onMon
         })}
         </AçılırBugünBölümü>
       </div>
+
+      {lifecycleKnown ? <>
+        <MonthlyLifecycleReportNotice report={lifecycleReport} />
+        <MonthlyLifecycleReportList title="Donduran Öğrenciler" emptyText="Bu ay dondurma kaydı yok." rows={lifecycle.frozenRows} report={lifecycleReport} />
+        <MonthlyLifecycleReportList title="Ayrılan Öğrenciler" emptyText="Bu ay ayrılma kaydı yok." rows={lifecycle.leftRows} report={lifecycleReport} />
+      </> : null}
 
       <div style={{ ...SECTION, padding:"15px 16px" }}>
         <AçılırBugünBölümü title="Öğretmenler" color="#111">
@@ -12524,6 +12733,8 @@ export default function App() {
   const [staffDeactivationIssueChecking, setStaffDeactivationIssueChecking] = useState(false);
   const [staffDeactivationBusyId, setStaffDeactivationBusyId] = useState("");
   const [monthlyReports, setMonthlyReports] = useState([]);
+  const [monthlyLifecycleArchiveIssue,setMonthlyLifecycleArchiveIssue] = useState(null);
+  const [monthlyLifecycleArchiveRetry,setMonthlyLifecycleArchiveRetry] = useState(0);
   const [downloadingReportId, setDownloadingReportId] = useState(null);
   const [loadedSources, setLoadedSources] = useState({ students:false, teachers:false, expenses:false });
   const pieceEditScopeRef=useRef(null);
@@ -12601,6 +12812,23 @@ export default function App() {
   const calendarProgramScopeKey=JSON.stringify([authSession?.user?.id,currentBranch?.id,protectedDataLoadGenerationRef.current]);
   const calendarProgramReady=!!(giris && authSession?.user?.id && currentBranch?.id && loadedSources.students && loadedSources.teachers && browserOnline && !connectionRevalidationRequired && !programChangeIssue && !programChangeWritingRef.current);
   const [toast, setToast] = useState(null);
+  const monthlyLifecycleActorId = authSession?.user?.id;
+  const monthlyLifecycleBranchId = currentBranch?.id;
+  const monthlyLifecycleReport = useMonthlyLifecycleReport({ actorId:monthlyLifecycleActorId, branchId:monthlyLifecycleBranchId,
+    generationRef:protectedDataLoadGenerationRef,
+    enabled:!!(mainTab === "ozet" && giris && monthlyLifecycleActorId && monthlyLifecycleBranchId && loadedSources.students && browserOnline
+      && !connectionRevalidationRequired && !accessContextLoading),
+    runWrite:task=>runBranchScopedWrite(task), notify:message=>pop(message),
+  });
+  const monthlyLifecycleArchiveError = monthlyLifecycleArchiveIssue?.actorId === monthlyLifecycleActorId
+    && monthlyLifecycleArchiveIssue?.branchId === monthlyLifecycleBranchId ? monthlyLifecycleArchiveIssue?.message : "";
+  const retryMonthlyLifecycleReport = () => {
+    monthlyLifecycleReport.onRetry?.();
+    if (!monthlyLifecycleArchiveError) return;
+    setMonthlyLifecycleArchiveIssue(null);
+    reportInitializationRef.current = false;
+    setMonthlyLifecycleArchiveRetry(previous=>previous+1);
+  };
   const activeCreditStudent = students.find(student=>student.id === detailSt?.id && student.branch_id === currentBranch?.id);
   const lessonCredits = useStudentLessonCredits({
     scope:{
@@ -15871,6 +16099,7 @@ export default function App() {
       }
       let rows = reportResult.data || [];
       const missingMonths = reportMonthsToEnsure(rows);
+      let lifecycleArchiveError = "";
       for (const targetMonth of missingMonths) {
         const cutoff = new Date(targetMonth.getFullYear(),targetMonth.getMonth()+1,1).toISOString();
         const withdrawnResult = await timedSingleLessonRequest(()=>supabase.rpc("get_new_registration_report_withdrawn_ids",{ p_branch_id:branch.id,p_until:cutoff }));
@@ -15890,7 +16119,15 @@ export default function App() {
           pop(monthReportLabel(targetMonth)+" raporunun yeni kayıt yanıtı eksik veya tekrarlı; rapor oluşturulmadı.",9000);
           continue;
         }
-        const snapshot = buildMonthlyInstitutionReport(students,teachers,expenses,targetMonth,branch,singleLessons,withdrawnIds);
+        let lifecycleAtCutoff;
+        try {
+          lifecycleAtCutoff = await readMonthlyLifecycleReportStates(branch.id,cutoff);
+        } catch {
+          lifecycleArchiveError = monthReportLabel(targetMonth)+" için dondurma ve ayrılma tercihleri doğrulanamadı. Ay sonu raporu oluşturulmadı.";
+          break;
+        }
+        if (reportSequence !== monthlyReportLoadSequenceRef.current) return;
+        const snapshot = buildMonthlyInstitutionReport(students,teachers,expenses,targetMonth,branch,singleLessons,withdrawnIds,lifecycleAtCutoff);
         const insertResult = await supabase.from("monthly_reports").insert({ branch_id:branch.id, report_month:monthReportDate(targetMonth), report_data:snapshot }).select("*").single();
         if (insertResult.error) {
           const duplicate = String(insertResult.error.code || "") === "23505";
@@ -15900,6 +16137,12 @@ export default function App() {
           }
         } else if (insertResult.data) rows = [insertResult.data,...rows];
       }
+      if (lifecycleArchiveError) {
+        if (reportSequence !== monthlyReportLoadSequenceRef.current) return;
+        setMonthlyReports(rows.sort((a,b)=>b.report_month.localeCompare(a.report_month)).map(reportFromRow));
+        setMonthlyLifecycleArchiveIssue({ actorId:monthlyLifecycleActorId, branchId:branch.id, message:lifecycleArchiveError });
+        return;
+      }
       const refreshed = await supabase.from("monthly_reports").select("*").eq("branch_id",branch.id).order("report_month",{ ascending:false });
       if (refreshed.error) {
         console.error("Aylık rapor arşivi doğrulanamadı:",refreshed.error);
@@ -15908,6 +16151,7 @@ export default function App() {
       }
       if (reportSequence !== monthlyReportLoadSequenceRef.current) return;
       setMonthlyReports((refreshed.data || []).map(reportFromRow));
+      setMonthlyLifecycleArchiveIssue(null);
     };
     initialize().catch(error=>{
       console.error("Aylık rapor başlatma hatası:",error);
@@ -15915,7 +16159,7 @@ export default function App() {
     }).finally(()=>{
       branchScopedWriteCountRef.current = Math.max(0,branchScopedWriteCountRef.current - 1);
     });
-  },[giris,currentBranch?.id,activeOrganization?.id,loadedSources.students,loadedSources.teachers,loadedSources.expenses,singleLessonsLoaded,newRegistrationReportStateReady,students,teachers,expenses,singleLessons]);
+  },[giris,currentBranch?.id,activeOrganization?.id,loadedSources.students,loadedSources.teachers,loadedSources.expenses,singleLessonsLoaded,newRegistrationReportStateReady,students,teachers,expenses,singleLessons,monthlyLifecycleArchiveRetry]);
 
   const handleMonthlyReportDownload = async report => {
     if (!report?.id || downloadingReportId) return;
@@ -20357,7 +20601,9 @@ export default function App() {
         {mainTab === "ogretmenler" ? <ÖğretmenlerPaneli students={students} teachers={teachers} singleLessons={calendarSingleLessons} onStudentClick={setDetailSt} onSingleLessonClick={openCalendarSingleLesson} onExtraLessonClick={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} calendarMoveReadScope={{ actorUserId:authSession?.user?.id, branchId:currentBranch?.id, generation:protectedDataLoadGenerationRef.current }} /> : null}
         {mainTab === "tekders" ? <SingleLessonsPanel lessons={singleLessons} loading={singleLessonsLoading} onEdit={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onStatus={handleSingleLessonStatus} onPayment={handleSingleLessonPayment} onDelete={handleSingleLessonDelete} busyIds={singleLessonBusyIds} onTrialAppointment={lesson=>openTrialAppointment(lesson)} trialAppointmentOpeningId={trialAppointmentOpeningId} /> : null}
         {mainTab === "gelir" ? <FinansRaporu students={students} expenses={expenses} singleLessons={singleLessons} onExpenseAdd={handleExpenseAdd} onExpenseRemove={handleExpenseRemove} /> : null}
-        {mainTab === "ozet" ? <>{weeklyReportReady?<WeeklyReportsSection key={weeklyReportScopeKey+":"+weeklyReportReady} current={weeklyVisibleState.current} reports={weeklyVisibleState.reports} onDownload={handleWeeklyReportDownload} busyId={weeklyDownloadingId} error={weeklyVisibleState.error} loading={weeklyVisibleState.loading} onCheck={()=>loadWeeklyReports()} />:null}<AylikOzet students={students} teachers={teachers} singleLessons={singleLessons} monthlyReports={monthlyReports} onMonthlyReportDownload={handleMonthlyReportDownload} downloadingReportId={downloadingReportId} onTeacherAdd={handleTeacherAdd} onTeacherToggle={handleTeacherToggle} newRegistrationReportStates={newRegistrationReportStates} newRegistrationReportStateReady={newRegistrationReportStateReady} newRegistrationReportStateError={newRegistrationReportStateError} newRegistrationReportBusyId={newRegistrationReportBusyId} onNewRegistrationReportToggle={handleNewRegistrationReportToggle} onNewRegistrationReportRetry={()=>loadNewRegistrationReportStates()} />
+        {mainTab === "ozet" ? <>{weeklyReportReady?<WeeklyReportsSection key={weeklyReportScopeKey+":"+weeklyReportReady} current={weeklyVisibleState.current} reports={weeklyVisibleState.reports} onDownload={handleWeeklyReportDownload} busyId={weeklyDownloadingId} error={weeklyVisibleState.error} loading={weeklyVisibleState.loading} onCheck={()=>loadWeeklyReports()} />:null}<AylikOzet students={students} teachers={teachers} singleLessons={singleLessons} monthlyReports={monthlyReports} onMonthlyReportDownload={handleMonthlyReportDownload} downloadingReportId={downloadingReportId} onTeacherAdd={handleTeacherAdd} onTeacherToggle={handleTeacherToggle} newRegistrationReportStates={newRegistrationReportStates} newRegistrationReportStateReady={newRegistrationReportStateReady} newRegistrationReportStateError={newRegistrationReportStateError} newRegistrationReportBusyId={newRegistrationReportBusyId} onNewRegistrationReportToggle={handleNewRegistrationReportToggle} onNewRegistrationReportRetry={()=>loadNewRegistrationReportStates()}
+          lifecycleReport={{ ...monthlyLifecycleReport, archiveError:monthlyLifecycleArchiveError,
+            onRetry:monthlyLifecycleReport.onRetry ? retryMonthlyLifecycleReport : undefined }} />
           {sentPeriodSummaries.length ? <div style={{ ...SECTION, padding:"15px 16px" }}>
             <AçılırBugünBölümü title={`Gönderilmiş Özetler (${sentPeriodSummaries.length})`} color="#111">
               <SentPeriodSummariesSheet embedded rows={sentPeriodSummaries} busyStudentId={summaryOpeningId} onStudentClick={setDetailSt} onSummary={handlePaketOzetiAc} onCorrect={openPeriodCorrection} />
