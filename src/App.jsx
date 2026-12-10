@@ -3277,12 +3277,12 @@ function recordedLessonGoal(record) {
 function studentLessonGoalRows(student) {
   const row=(record,type,date)=>{
     const goal=recordedLessonGoal(record);
-    return goal && record.id ? [{...goal,key:type+"|"+record.id,sourceId:record.id,type,date}] : [];
+    return goal && record.id ? [{...goal,key:type+"|"+record.id,sourceId:record.id,type,date,timestamp:calendarReadDate(date).getTime()}] : [];
   };
   const lessons=(student.schedule || []).flatMap(lesson=>lesson.status === "completed" ? row(lesson,"normal",lesson.date) : []);
   const makeup=(student.telafi_records || []).flatMap(record=>
     String(record.done).toLowerCase() === "true" && record.doneStatus === "attended" ? row(record,"telafi",telafiDoneAt(record)) : []);
-  return [...lessons,...makeup].sort((a,b)=>(Date.parse(b.date)||0)-(Date.parse(a.date)||0));
+  return [...lessons,...makeup].sort((a,b)=>(b.timestamp||0)-(a.timestamp||0));
 }
 
 function studentPieceHistory(student) {
@@ -6237,7 +6237,7 @@ function LessonGoalsPanel({ student }) {
         {matches.length ? <ul style={{ listStyle:"none", margin:0, padding:0 }}>
           {matches.map(goal=><li key={goal.key} style={{ marginBottom:6, padding:"8px 9px", border:"1px solid #e2e8f0", borderRadius:8, background:"#fff", overflowWrap:"anywhere" }}>
             <p style={{ margin:0, fontSize:13, color:"#334155", whiteSpace:"pre-wrap" }}>{goal.text}</p>
-            <p style={{ margin:"4px 0 0", fontSize:11, color:"#64748b" }}>{[isValidDateValue(goal.date) ? fmtDate(goal.date) : "",goal.type === "normal" ? "Normal ders" : "Telafi dersi",goal.points+"/20"].filter(Boolean).join(" · ")}</p>
+            <p style={{ margin:"4px 0 0", fontSize:11, color:"#64748b" }}>{[calendarDateLabel(goal.timestamp,{weekday:"short",day:"numeric",month:"long"}),goal.type === "normal" ? "Normal ders" : "Telafi dersi",goal.points+"/20"].filter(Boolean).join(" · ")}</p>
           </li>)}
         </ul> : null}
       </section>;
