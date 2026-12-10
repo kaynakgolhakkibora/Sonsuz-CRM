@@ -826,9 +826,16 @@ function calculateLessonScore({ homeworkStatus, homeworkApplicable=true, activeM
 
 const LESSON_SCORING_V200 = 200;
 const LESSON_SCORING_V213 = 213;
+const LESSON_SCORING_V334 = 334;
+const LESSON_GOAL_TEXT_LIMIT = 500;
+const LESSON_GOAL_RESULTS = [
+  { value:"reached", label:"Ulaşıldı", points:20 },
+  { value:"partial", label:"Kısmen Ulaşıldı", points:10 },
+  { value:"not_reached", label:"Ulaşılmadı", points:0 },
+];
 
 function isVersionedLessonScoring(version) {
-  return version === LESSON_SCORING_V200 || version === LESSON_SCORING_V213;
+  return version === LESSON_SCORING_V200 || version === LESSON_SCORING_V213 || version === LESSON_SCORING_V334;
 }
 const TECHNICAL_QUESTIONS_V200 = {
   Piyano:[
@@ -860,7 +867,7 @@ function lessonEvaluationScoringVersion(record) {
   if (marker !== undefined) return isVersionedLessonScoring(marker) ? marker : null;
   const stored = record?.lessonScore ?? record?.lesson_score;
   return record?.status === "completed" || record?.done === true || String(record?.done).toLowerCase() === "true"
-    || (stored !== null && stored !== undefined && String(stored).trim() !== "") ? 199 : LESSON_SCORING_V213;
+    || (stored !== null && stored !== undefined && String(stored).trim() !== "") ? 199 : LESSON_SCORING_V334;
 }
 
 function emptyTechnicalAssessment() {
@@ -925,21 +932,57 @@ function calculateLessonScoreV213({ homeworkStatus, homeworkApplicable=true, act
     earned, maximum, total:inactive ? homework : roundedScore((earned*100)/maximum), homeworkApplicable };
 }
 
+function lessonGoalResult(value) {
+  return LESSON_GOAL_RESULTS.find(result=>result.value===value);
+}
+
+function normalizeLessonGoal(value) {
+  if (typeof value?.text !== "string") return null;
+  const text = value.text.trim();
+  if (!text || [...text].length > LESSON_GOAL_TEXT_LIMIT || /[\u0000\uD800-\uDFFF]/u.test(text) || !lessonGoalResult(value.status)) return null;
+  return { text, status:value.status };
+}
+
+function calculateLessonScoreV334(input) {
+  const base = calculateLessonScoreV213(input);
+  const goal = normalizeLessonGoal(input.lessonGoal);
+  if (!base || !goal || (base.inactive && goal.status !== "not_reached")) return null;
+  const points = lessonGoalResult(goal.status).points;
+  const homework = base.homework / 3 * 2;
+  const active = base.active / 2;
+  const maximum = base.homeworkApplicable ? 100 : 80;
+  const earned = homework + active + base.redirection + base.technical + points;
+  // Assessed technical averages have denominators 1, 2, 3, or 4.
+  const earnedTwelfths = (homework + active + base.redirection + points) * 12 + Math.round(base.technical * 12);
+  return {
+    ...base, scoringVersion:LESSON_SCORING_V334,
+    homework, homeworkMaximum:base.homeworkApplicable ? 20 : 0,
+    active, activeMaximum:10, lessonGoal:{...goal,points}, lessonGoalMaximum:20,
+    earned, maximum, total:base.inactive ? homework : Math.round(earnedTwelfths * 1000 / (maximum * 12)) / 10,
+  };
+}
+
+function calculateVersionedLessonScore(version, input) {
+  if (version === LESSON_SCORING_V334) return calculateLessonScoreV334(input);
+  return version === LESSON_SCORING_V200 ? calculateLessonScoreV200(input) : calculateLessonScoreV213(input);
+}
+
 function lessonEvaluationMetrics(detail, record) {
   if (isVersionedLessonScoring(detail.scoringVersion)) return {
     scoringVersion:detail.scoringVersion,
     instrument:String(detail.instrument || record?.lessonScoreBreakdown?.instrument || ""),
     ...(detail.scoringVersion === LESSON_SCORING_V200 ? {cognitiveMinutes:Number(detail.cognitiveMinutes)} : {}),
+    ...(detail.scoringVersion === LESSON_SCORING_V334 ? {lessonGoal:normalizeLessonGoal(detail.lessonGoal)} : {}),
     ...(detail.technicalAssessment === null ? {} : {technicalAssessment:detail.technicalAssessment}),
   };
   return { taskFocusMinutes:Math.max(0,parseInt(detail.taskFocusMinutes)||0) };
 }
 
 function scoreForEvaluation(evaluation) {
-  if (evaluation?.scoringVersion === LESSON_SCORING_V213) return calculateLessonScoreV213({ ...evaluation, technicalAssessment:evaluation.technicalAssessment ?? null, homeworkApplicable:!!evaluation.previousHomeworkSource });
-  return evaluation?.scoringVersion === LESSON_SCORING_V200
-    ? calculateLessonScoreV200({ ...evaluation, technicalAssessment:evaluation.technicalAssessment ?? null, homeworkApplicable:!!evaluation.previousHomeworkSource })
-    : calculateLessonScore({ ...evaluation, homeworkApplicable:!!evaluation.previousHomeworkSource });
+  if (isVersionedLessonScoring(evaluation?.scoringVersion)) return calculateVersionedLessonScore(evaluation.scoringVersion,{
+    ...evaluation, technicalAssessment:evaluation.technicalAssessment ?? null, homeworkApplicable:!!evaluation.previousHomeworkSource,
+  });
+  return calculateLessonScore({ ...evaluation, homeworkApplicable:!!evaluation.previousHomeworkSource });
 }
 
 function lessonScoreBreakdownMatches(actual, expected) {
@@ -968,6 +1011,7 @@ function technicalAnswerLabel(value) {
 function lessonEvaluationBreakdownText(record) {
   const b=record?.lessonScoreBreakdown;
   if (!b) return "";
+  if (b.scoringVersion === LESSON_SCORING_V334) return (b.homeworkApplicable === false ? "Değerlendirilecek önceki ödev yok" : "Ödev "+b.homework+"/20")+" · Aktif süre "+b.active+"/10 · Yönlendirme "+b.redirection+"/10 · Teknik "+fmtNumber(b.technical)+"/40 · Ders hedefi "+b.lessonGoal?.points+"/20";
   if (b.scoringVersion === LESSON_SCORING_V213) return (b.homeworkApplicable === false ? "Değerlendirilecek önceki ödev yok" : "Ödev "+b.homework+"/30")+" · Aktif süre "+b.active+"/20 · Yönlendirme "+b.redirection+"/10 · Teknik "+fmtNumber(b.technical)+"/40";
   if (b.scoringVersion !== undefined && b.scoringVersion !== LESSON_SCORING_V200) return "Bu değerlendirme modeli bu sürümde desteklenmiyor.";
   if (b.scoringVersion !== LESSON_SCORING_V200) return (b.homeworkApplicable === false ? "Değerlendirilecek önceki ödev yok" : "Ödev "+b.homework+"/40")+" · Aktif süre "+b.active+"/10 · Görev odağı "+b.taskFocus+"/20 · Yönlendirme "+b.redirection+"/30";
@@ -2222,7 +2266,8 @@ function telafiStatusLabel(record) {
 }
 
 function telafiMetricText(record) {
-  if (record?.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V213) return (record.activeMinutes || 0)+" dk aktif"+(record.lessonScoreBreakdown.inactive ? " · Diğer değerlendirmeler uygulanmadı" : " · "+(record.redirectionCount || 0)+" yönlendirme");
+  const version=record?.lessonScoreBreakdown?.scoringVersion;
+  if (version === LESSON_SCORING_V213 || version === LESSON_SCORING_V334) return (record.activeMinutes || 0)+" dk aktif"+(record.lessonScoreBreakdown.inactive ? " · Diğer değerlendirmeler uygulanmadı" : " · "+(record.redirectionCount || 0)+" yönlendirme");
   if (record?.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V200) {
     const b=record.lessonScoreBreakdown;
     return (record.activeMinutes || 0)+" dk aktif"+(b.inactive ? " · Diğer değerlendirmeler uygulanmadı" : " · "+b.cognitiveMinutes+" dk bilişsel dayanıklılık · "+(record.redirectionCount || 0)+" yönlendirme");
@@ -3219,6 +3264,27 @@ function periodEvaluationScore(attendanceScore, lessonAverage, pieceScore) {
   return roundedScore(((Number(attendanceScore)||0) + (Number(lessonAverage)||0) + (Number(pieceScore)||0)) / 3);
 }
 
+function recordedLessonGoal(record) {
+  const breakdown=record?.lessonScoreBreakdown;
+  if (breakdown?.scoringVersion !== LESSON_SCORING_V334) return null;
+  const goal=normalizeLessonGoal(breakdown.lessonGoal);
+  if (!goal) return null;
+  const result=lessonGoalResult(goal.status);
+  if (breakdown.lessonGoal.points !== result.points) return null;
+  return {...goal,label:result.label,points:result.points};
+}
+
+function studentLessonGoalRows(student) {
+  const row=(record,type,date)=>{
+    const goal=recordedLessonGoal(record);
+    return goal && record.id ? [{...goal,key:type+"|"+record.id,sourceId:record.id,type,date}] : [];
+  };
+  const lessons=(student.schedule || []).flatMap(lesson=>lesson.status === "completed" ? row(lesson,"normal",lesson.date) : []);
+  const makeup=(student.telafi_records || []).flatMap(record=>
+    String(record.done).toLowerCase() === "true" && record.doneStatus === "attended" ? row(record,"telafi",telafiDoneAt(record)) : []);
+  return [...lessons,...makeup].sort((a,b)=>(Date.parse(b.date)||0)-(Date.parse(a.date)||0));
+}
+
 function studentPieceHistory(student) {
   return (student.package_summary_logs || [])
     .map(log => {
@@ -3307,6 +3373,7 @@ function normalLessonEvaluationKnownRejection(error) {
   return [
     "LESSON_EVALUATION_V200_",
     "LESSON_EVALUATION_V213_",
+    "LESSON_EVALUATION_V334_",
     "NORMAL_LESSON_EVALUATION_NOT_AUTHORIZED",
     "NORMAL_LESSON_EVALUATION_INVALID_INPUT",
     "NORMAL_LESSON_EVALUATION_INPUT_TOO_LONG",
@@ -3331,6 +3398,7 @@ function normalLessonEvaluationKnownRejection(error) {
 function normalLessonEvaluationErrorText(error) {
   const message = String(error?.message || error || "");
   if (message.includes("LESSON_EVALUATION_V213_NEW_MODEL_REQUIRED")) return "Yeni ders değerlendirme modeli için uygulamayı yenileyip formu yeniden açın. Kayıt yapılmadı.";
+  if (message.includes("LESSON_EVALUATION_V334_")) return "Ders hedefi veya değerlendirme modeli doğrulanamadı. Güncel formu yeniden açın. Kayıt yapılmadı.";
   if (message.includes("STALE_STUDENT")) return "Öğrenci kaydı başka bir işlemle değişti. Eski ekran bilgisi gönderilmedi; liste Supabase'den yenilendi.";
   if (message.includes("CORRECTION_REASON_REQUIRED")) return "Daha önce değerlendirilmiş ders için düzeltme nedeni zorunludur. Kayıt yapılmadı.";
   if (message.includes("NOT_AUTHORIZED")) return "Bu öğrencinin şubesinde değerlendirme kaydetme yetkisi doğrulanamadı. Kayıt yapılmadı.";
@@ -3634,6 +3702,7 @@ function normalLessonMakeupCompletionKnownRejection(error) {
   return [
     "LESSON_EVALUATION_V200_",
     "LESSON_EVALUATION_V213_",
+    "LESSON_EVALUATION_V334_",
     "NORMAL_LESSON_MAKEUP_COMPLETION_NOT_AUTHORIZED",
     "NORMAL_LESSON_MAKEUP_COMPLETION_INVALID_INPUT",
     "NORMAL_LESSON_MAKEUP_COMPLETION_INPUT_TOO_LONG",
@@ -3664,6 +3733,7 @@ function normalLessonMakeupCompletionKnownRejection(error) {
 function normalLessonMakeupCompletionErrorText(error) {
   const message = String(error?.message || error || "");
   if (message.includes("LESSON_EVALUATION_V213_NEW_MODEL_REQUIRED")) return "Yeni ders değerlendirme modeli için uygulamayı yenileyip formu yeniden açın. Kayıt yapılmadı.";
+  if (message.includes("LESSON_EVALUATION_V334_")) return "Telafi dersi hedefi veya değerlendirme modeli doğrulanamadı. Güncel formu yeniden açın. Kayıt yapılmadı.";
   if (message.includes("STALE_STUDENT") || message.includes("PLAN_MISMATCH")) return "Öğrenci veya telafi planı başka bir işlemle değişti. Eski ekran bilgisi gönderilmedi; liste Supabase'den yenilendi.";
   if (message.includes("CORRECTION_REASON_REQUIRED")) return "Daha önce tamamlanmış telafi verilerini değiştirmek için düzeltme nedeni zorunludur. Kayıt yapılmadı.";
   if (message.includes("ALREADY_COMPLETED")) return "Bu tamamlanmış telafi sonucu bu işlemle değiştirilemez. Kayıt yapılmadı; liste yenilendi.";
@@ -4341,7 +4411,7 @@ function RecordedTechnicalAssessment({ record }) {
   const b=record?.lessonScoreBreakdown;
   if (!isVersionedLessonScoring(b?.scoringVersion)) return null;
   const answers=b.technicalAssessment, questions=technicalQuestionsForInstrument(b.instrument);
-  if (b.inactive) return <p style={{ fontSize:12,color:"#64748b" }}>{b.scoringVersion === LESSON_SCORING_V213 ? "Aktif süre 0: yeniden yönlendirme ve teknik değerlendirme uygulanmadı." : "Aktif süre 0: bilişsel dayanıklılık, yeniden yönlendirme ve teknik değerlendirme uygulanmadı."}</p>;
+  if (b.inactive) return <p style={{ fontSize:12,color:"#64748b" }}>{b.scoringVersion === LESSON_SCORING_V200 ? "Aktif süre 0: bilişsel dayanıklılık, yeniden yönlendirme ve teknik değerlendirme uygulanmadı." : "Aktif süre 0: yeniden yönlendirme ve teknik değerlendirme uygulanmadı."}</p>;
   if (!answers || !questions) return null;
   return <details style={{ marginTop:8,fontSize:12 }}><summary style={{ cursor:"pointer",fontWeight:700 }}>Teknik değerlendirme · {fmtNumber(b.technical)}/40</summary>
     <p>Yönergeleri uygulama: {technicalAnswerLabel(answers.instructions)}</p>
@@ -4349,6 +4419,30 @@ function RecordedTechnicalAssessment({ record }) {
     {questions.map(([label],index)=><p key={label}>{label}: {technicalAnswerLabel(answers.skills[index])}</p>)}
     <p>Parça takibi: {technicalAnswerLabel(answers.tracking)}</p>
   </details>;
+}
+
+function LessonGoalFields({ value, onChange, inactive, disabled }) {
+  const id=useId();
+  return <fieldset disabled={disabled} style={{ margin:"14px 0 0", padding:"10px 12px 12px", minWidth:0, border:"1px solid #c7d2fe", borderRadius:12 }}>
+    <legend style={{ padding:"0 5px", fontSize:13, fontWeight:800, color:"#3730a3" }}>Ders Hedefi · 20 puan</legend>
+    <label htmlFor={id+"-text"} style={{...LBL,marginTop:0}}>Ders Hedefi</label>
+    <input id={id+"-text"} style={INP} value={value.text} maxLength={LESSON_GOAL_TEXT_LIMIT*2} placeholder="Örn. Parçanın ilk dört ölçüsünü akıcı çalmak" onChange={event=>onChange({...value,text:event.target.value})} />
+    <label htmlFor={id+"-result"} style={LBL}>Hedef Sonucu</label>
+    <select id={id+"-result"} style={INP} value={value.status} onChange={event=>onChange({...value,status:event.target.value})}>
+      <option value="">Seçin</option>
+      {LESSON_GOAL_RESULTS.map(result=><option key={result.value} value={result.value} disabled={inactive && result.points>0}>{result.label} · {result.points} puan</option>)}
+    </select>
+    {inactive ? <p style={{ margin:"6px 0 0", fontSize:12, color:"#64748b" }}>Aktif süre 0 olduğunda sonucu Ulaşılmadı olarak seçin.</p> : null}
+  </fieldset>;
+}
+
+function RecordedLessonGoal({ record }) {
+  const goal=recordedLessonGoal(record);
+  if (!goal) return null;
+  return <div style={{ marginTop:8, padding:"8px 10px", border:"1px solid #c7d2fe", borderRadius:9, background:"#eef2ff", overflowWrap:"anywhere" }}>
+    <strong style={{ fontSize:12, color:"#3730a3" }}>Ders Hedefi · {goal.label} · {goal.points}/20</strong>
+    <p style={{ margin:"4px 0 0", fontSize:13, color:"#334155", whiteSpace:"pre-wrap" }}>{goal.text}</p>
+  </div>;
 }
 
 function MakeupCancellationReasonOptions({ value, onChange, disabled=false }) {
@@ -4388,22 +4482,26 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
   const scoringVersion=isVersionedLessonScoring(evaluationContext.scoringVersion) ? evaluationContext.scoringVersion : lessonEvaluationScoringVersion(lesson);
   const isNewEvaluation=isVersionedLessonScoring(scoringVersion);
   const usesCognitive=scoringVersion === LESSON_SCORING_V200;
+  const usesGoal=scoringVersion === LESSON_SCORING_V334;
   const evaluationInstrument=evaluationContext.instrument;
   const [cognitiveMinutes,setCognitiveMinutes]=useState(lesson?.lessonScoreBreakdown?.cognitiveMinutes ?? "");
   const [technicalAssessment,setTechnicalAssessment]=useState(()=>lesson?.lessonScoreBreakdown?.technicalAssessment || emptyTechnicalAssessment());
   const [technicalOpen,setTechnicalOpen]=useState(false);
+  const [lessonGoal,setLessonGoal]=useState(()=>recordedLessonGoal(lesson) || {text:"",status:""});
   const inactive=isNewEvaluation && activeMinutes !== "" && Number(activeMinutes) === 0;
   const changeActiveMinutes=value=>{
     setActiveMinutes(value); setFormError("");
     if (isNewEvaluation && value !== "" && Number(value) === 0) {
       setCognitiveMinutes("0"); setRedirectionCount("0"); setTechnicalAssessment(emptyTechnicalAssessment()); setTechnicalOpen(false);
+      if (usesGoal) setLessonGoal(goal=>lessonGoalResult(goal.status)?.points > 0 ? {...goal,status:""} : goal);
     } else if (inactive) {
       setCognitiveMinutes(""); setRedirectionCount(""); setTechnicalAssessment(emptyTechnicalAssessment());
     }
   };
   const scoringInput={ homeworkStatus, homeworkApplicable:!!homeworkToEvaluate, activeMinutes, taskFocusMinutes, redirectionCount,
-    instrument:evaluationInstrument, ...(usesCognitive ? {cognitiveMinutes:inactive?0:cognitiveMinutes} : {}), technicalAssessment:inactive?null:technicalAssessment };
-  const scorePreview=isNewEvaluation ? (usesCognitive ? calculateLessonScoreV200(scoringInput) : calculateLessonScoreV213(scoringInput)) : null;
+    instrument:evaluationInstrument, ...(usesCognitive ? {cognitiveMinutes:inactive?0:cognitiveMinutes} : {}), technicalAssessment:inactive?null:technicalAssessment,
+    ...(usesGoal ? {lessonGoal} : {}) };
+  const scorePreview=isNewEvaluation ? calculateVersionedLessonScore(scoringVersion,scoringInput) : null;
 
   const [pendingExceptionAction, setPendingExceptionAction] = useState("");
   const [cancellationReason,setCancellationReason] = useState("");
@@ -4460,7 +4558,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
               {[
                 ["Ders süresi", getLessonDuration(student, lesson)+" dk"],
                 ["Aktif ders süresi", lesson.activeMinutes ?? lesson.active_minutes, " dk"],
-                ...(lesson.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V213 ? [] : [[lesson.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V200 ? "Bilişsel dayanıklılık" : lesson.taskFocusMinutes !== undefined || lesson.task_focus_minutes !== undefined ? "Görev odağını sürdürme" : "En uzun odaklanma", lesson.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V200 ? lesson.lessonScoreBreakdown.cognitiveMinutes : lesson.taskFocusMinutes ?? lesson.task_focus_minutes ?? lesson.focusMinutes ?? lesson.focus_minutes, " dk"]]),
+                ...([LESSON_SCORING_V213,LESSON_SCORING_V334].includes(lesson.lessonScoreBreakdown?.scoringVersion) ? [] : [[lesson.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V200 ? "Bilişsel dayanıklılık" : lesson.taskFocusMinutes !== undefined || lesson.task_focus_minutes !== undefined ? "Görev odağını sürdürme" : "En uzun odaklanma", lesson.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V200 ? lesson.lessonScoreBreakdown.cognitiveMinutes : lesson.taskFocusMinutes ?? lesson.task_focus_minutes ?? lesson.focusMinutes ?? lesson.focus_minutes, " dk"]]),
                 ["Yeniden yönlendirme", lesson.redirectionCount ?? lesson.redirection_count, " kez"],
                 [lesson.lessonFocus || lesson.lesson_focus ? "Dersin temel odağı" : "Dersin güçlü bölümü", lesson.lessonFocus || lesson.lesson_focus || lesson.focusSection || lesson.focus_section],
                 ["En verimli zaman", lesson.productiveWindow || lesson.productive_window],
@@ -4475,6 +4573,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
                 <p style={{ margin:"4px 0 0", fontSize:20, fontWeight:900, color:"#065f46" }}>{fmtNumber(storedLessonScore(lesson))}/100</p>
                 {lesson.lessonScoreBreakdown ? <p style={{ margin:"5px 0 0", fontSize:11, color:"#047857" }}>{lessonEvaluationBreakdownText(lesson)}</p> : null}
               </div> : null}
+              <RecordedLessonGoal record={lesson} />
               <RecordedTechnicalAssessment record={lesson} />
               <div style={{ marginTop:7, background:"#fff", border:"1px solid #e2e8f0", borderRadius:9, padding:"8px 9px" }}>
                 <p style={{ margin:0, fontSize:10, fontWeight:800, color:"#94a3b8", letterSpacing:.5 }}>ÖĞRETMEN NOTU</p>
@@ -4560,7 +4659,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
         </div> : null}
         <label style={{ ...LBL, marginTop:0 }}>Aktif Ders Süresi (dk)</label>
         <input style={INP} type="number" min={0} max={getLessonDuration(student, lesson)} value={activeMinutes} onChange={e=>changeActiveMinutes(e.target.value)} placeholder="Örn. 35" />
-        {scoringVersion !== LESSON_SCORING_V213 ? <>
+        {!usesGoal && scoringVersion !== LESSON_SCORING_V213 ? <>
         <label style={LBL}>{isNewEvaluation ? "Bilişsel Dayanıklılık Süresi (yaklaşık dk)" : "Görev Odağını Sürdürme (en uzun / yaklaşık dk)"}</label>
         <input style={INP} type="number" min={0} max={getLessonDuration(student, lesson)} disabled={inactive} value={isNewEvaluation ? (inactive ? 0 : cognitiveMinutes) : taskFocusMinutes} onChange={e=>{ if(isNewEvaluation) setCognitiveMinutes(e.target.value); else setTaskFocusMinutes(e.target.value); setFormError(""); }} placeholder="Örn. 17" />
         </> : null}
@@ -4580,6 +4679,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
           {lessonFocus && !LESSON_FOCUS_OPTIONS.includes(lessonFocus) ? <option value={lessonFocus}>{lessonFocus} (Eski kayıt)</option> : null}
           {LESSON_FOCUS_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
         </select>
+        {usesGoal ? <LessonGoalFields value={lessonGoal} onChange={value=>{setLessonGoal(value);setFormError("");}} inactive={inactive} disabled={saving} /> : null}
         <label style={LBL}>Öğretmen Notu (İsteğe Bağlı)</label>
         <NoteArea value={note} onChange={value=>{ setNote(value); setFormError(""); }} placeholder="Kısa not" />
         <label style={LBL}>Gelecek Ders İçin Ödev (İsteğe Bağlı)</label>
@@ -4601,6 +4701,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
           if (!isNewEvaluation && (taskFocusMinutes === "" || parseInt(taskFocusMinutes) < 0 || parseInt(taskFocusMinutes) > duration)) { setFormError("Geçerli görev odağı süresi girin."); return; }
           if (redirectionCount === "" || parseInt(redirectionCount) < 0) { setFormError("Yeniden yönlendirme sayısını girin; gerekmediyse 0 yazın."); return; }
           if (scoringVersion === null) { setFormError("Bu değerlendirme modeli bu sürümde desteklenmiyor."); return; }
+          if (usesGoal && !normalizeLessonGoal(lessonGoal)) { setFormError("Ders hedefini en fazla 500 karakterle yazıp sonucunu seçin."); return; }
                   if (isNewEvaluation && (!scorePreview || (usesCognitive && Number(cognitiveMinutes) > duration))) { setFormError(usesCognitive ? "Bilişsel süreyi ve bütün teknik değerlendirme cevaplarını kontrol edin." : "Bütün teknik değerlendirme cevaplarını kontrol edin."); return; }
                   if (!lessonFocus) { setFormError("Dersin temel odağını seçin."); return; }
           if (correctionRequired && !correctionReason.trim()) { requestCorrectionReason(); return; }
@@ -4615,6 +4716,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
             note:note.trim(),
             activeMinutes:isNewEvaluation ? Number(activeMinutes) : parseInt(activeMinutes)||0,
             ...(isNewEvaluation ? {scoringVersion,evaluationContextVersion:evaluationContext.recordVersion,instrument:evaluationInstrument,...(usesCognitive ? {cognitiveMinutes:inactive?0:Number(cognitiveMinutes)} : {}),technicalAssessment:inactive?null:technicalAssessment} : {taskFocusMinutes:parseInt(taskFocusMinutes)||0}),
+            ...(usesGoal ? {lessonGoal:normalizeLessonGoal(lessonGoal)} : {}),
             redirectionCount:isNewEvaluation ? Number(redirectionCount) : parseInt(redirectionCount)||0,
             lessonFocus,
             lessonScore:scoreBreakdown.total,
@@ -4911,22 +5013,26 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
   const scoringVersion=isVersionedLessonScoring(evaluationContext.scoringVersion) ? evaluationContext.scoringVersion : lessonEvaluationScoringVersion(record);
   const isNewEvaluation=isVersionedLessonScoring(scoringVersion);
   const usesCognitive=scoringVersion === LESSON_SCORING_V200;
+  const usesGoal=scoringVersion === LESSON_SCORING_V334;
   const evaluationInstrument=evaluationContext.instrument;
   const [cognitiveMinutes,setCognitiveMinutes]=useState(record?.lessonScoreBreakdown?.cognitiveMinutes ?? "");
   const [technicalAssessment,setTechnicalAssessment]=useState(()=>record?.lessonScoreBreakdown?.technicalAssessment || emptyTechnicalAssessment());
   const [technicalOpen,setTechnicalOpen]=useState(false);
+  const [lessonGoal,setLessonGoal]=useState(()=>recordedLessonGoal(record) || {text:"",status:""});
   const inactive=isNewEvaluation && activeMinutes !== "" && Number(activeMinutes) === 0;
   const changeActiveMinutes=value=>{
     setActiveMinutes(value); setFormError("");
     if (isNewEvaluation && value !== "" && Number(value) === 0) {
       setCognitiveMinutes("0"); setRedirectionCount("0"); setTechnicalAssessment(emptyTechnicalAssessment()); setTechnicalOpen(false);
+      if (usesGoal) setLessonGoal(goal=>lessonGoalResult(goal.status)?.points > 0 ? {...goal,status:""} : goal);
     } else if (inactive) {
       setCognitiveMinutes(""); setRedirectionCount(""); setTechnicalAssessment(emptyTechnicalAssessment());
     }
   };
   const scoringInput={ homeworkStatus, homeworkApplicable:!!homeworkToEvaluate, activeMinutes, taskFocusMinutes, redirectionCount,
-    instrument:evaluationInstrument, ...(usesCognitive ? {cognitiveMinutes:inactive?0:cognitiveMinutes} : {}), technicalAssessment:inactive?null:technicalAssessment };
-  const scorePreview=isNewEvaluation ? (usesCognitive ? calculateLessonScoreV200(scoringInput) : calculateLessonScoreV213(scoringInput)) : null;
+    instrument:evaluationInstrument, ...(usesCognitive ? {cognitiveMinutes:inactive?0:cognitiveMinutes} : {}), technicalAssessment:inactive?null:technicalAssessment,
+    ...(usesGoal ? {lessonGoal} : {}) };
+  const scorePreview=isNewEvaluation ? calculateVersionedLessonScore(scoringVersion,scoringInput) : null;
 
   const [savingPlan, setSavingPlan] = useState(false);
   const [savingCompletion, setSavingCompletion] = useState(false);
@@ -5001,6 +5107,7 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
             {telafiDoneAt(record) && <p style={{ margin:"4px 0 0", fontSize:13, color:"#16a34a" }}>{telafiDoneDateText(record)}</p>}
             {telafiMetricText(record) ? <p style={{ margin:"4px 0 0", fontSize:13, color:"#166534" }}>{telafiMetricText(record)}</p> : null}
             {storedLessonScore(record) !== null ? <p style={{ margin:"6px 0 0", fontSize:15, color:"#065f46", fontWeight:900 }}>Ders Verim Puanı: {fmtNumber(storedLessonScore(record))}/100</p> : null}
+            <RecordedLessonGoal record={record} />
             <RecordedTechnicalAssessment record={record} />
             {record.doneNote ? <p style={{ margin:"4px 0 0", fontSize:12, color:"#475569", fontStyle:"italic" }}>{record.doneNote}</p> : null}
             {checkedHomework ? <div style={{ marginTop:9, background:"#fffbeb", border:"1px solid #fde68a", borderRadius:9, padding:"8px 9px" }}>
@@ -5052,7 +5159,7 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
                 </div> : null}
                 <label style={{ ...LBL, marginTop:0 }}>Aktif Ders Süresi (dk)</label>
                 <input style={INP} type="number" min={0} max={duration} value={activeMinutes} onChange={e=>changeActiveMinutes(e.target.value)} placeholder="Örn. 35" />
-                {scoringVersion !== LESSON_SCORING_V213 ? <>
+                {!usesGoal && scoringVersion !== LESSON_SCORING_V213 ? <>
                 <label style={LBL}>{isNewEvaluation ? "Bilişsel Dayanıklılık Süresi (yaklaşık dk)" : "Görev Odağını Sürdürme (en uzun / yaklaşık dk)"}</label>
                 <input style={INP} type="number" min={0} max={duration} disabled={inactive} value={isNewEvaluation ? (inactive ? 0 : cognitiveMinutes) : taskFocusMinutes} onChange={e=>{ if(isNewEvaluation) setCognitiveMinutes(e.target.value); else setTaskFocusMinutes(e.target.value); setFormError(""); }} placeholder="Örn. 17" />
                 </> : null}
@@ -5072,6 +5179,7 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
                   {lessonFocus && !LESSON_FOCUS_OPTIONS.includes(lessonFocus) ? <option value={lessonFocus}>{lessonFocus} (Eski kayıt)</option> : null}
                   {LESSON_FOCUS_OPTIONS.map(s => <option key={s} value={s}>{s}</option>)}
                 </select>
+                {usesGoal ? <LessonGoalFields value={lessonGoal} onChange={value=>{setLessonGoal(value);setFormError("");}} inactive={inactive} disabled={savingCompletion} /> : null}
                 <label style={LBL}>Öğretmen Notu (İsteğe Bağlı)</label>
                 <NoteArea value={doneNote} onChange={value=>{ setDoneNote(value); setFormError(""); }} placeholder="Kısa not" />
                 <label style={LBL}>Gelecek Ders İçin Ödev (İsteğe Bağlı)</label>
@@ -5089,6 +5197,7 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
                   if (!isNewEvaluation && (taskFocusMinutes === "" || parseInt(taskFocusMinutes) < 0 || parseInt(taskFocusMinutes) > lessonDuration)) { setFormError("Geçerli görev odağı süresi girin."); return; }
                   if (redirectionCount === "" || parseInt(redirectionCount) < 0) { setFormError("Yeniden yönlendirme sayısını girin; gerekmediyse 0 yazın."); return; }
                   if (scoringVersion === null) { setFormError("Bu değerlendirme modeli bu sürümde desteklenmiyor."); return; }
+                  if (usesGoal && !normalizeLessonGoal(lessonGoal)) { setFormError("Ders hedefini en fazla 500 karakterle yazıp sonucunu seçin."); return; }
                   if (isNewEvaluation && (!scorePreview || (usesCognitive && Number(cognitiveMinutes) > lessonDuration))) { setFormError(usesCognitive ? "Bilişsel süreyi ve bütün teknik değerlendirme cevaplarını kontrol edin." : "Bütün teknik değerlendirme cevaplarını kontrol edin."); return; }
                   if (!lessonFocus) { setFormError("Dersin temel odağını seçin."); return; }
                   if (record.done && !correctionReason.trim()) { setFormError("Düzeltme nedenini yazın."); return; }
@@ -5099,6 +5208,7 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
                     doneNote:doneNote.trim(),
                     activeMinutes: isNewEvaluation ? Number(activeMinutes) : parseInt(activeMinutes) || 0,
                     ...(isNewEvaluation ? {scoringVersion,evaluationContextVersion:evaluationContext.recordVersion,instrument:evaluationInstrument,...(usesCognitive ? {cognitiveMinutes:inactive?0:Number(cognitiveMinutes)} : {}),technicalAssessment:inactive?null:technicalAssessment} : {taskFocusMinutes: parseInt(taskFocusMinutes) || 0}),
+                    ...(usesGoal ? {lessonGoal:normalizeLessonGoal(lessonGoal)} : {}),
                     redirectionCount: isNewEvaluation ? Number(redirectionCount) : parseInt(redirectionCount) || 0,
                     lessonFocus,
                     lessonScore:scoreBreakdown.total,
@@ -6115,6 +6225,26 @@ function StudentLessonCreditSheet({ sheet, teachers, model, onClose, onSave }) {
   </Sheet>;
 }
 
+function LessonGoalsPanel({ student }) {
+  const [open,setOpen]=useState(false);
+  const rows=studentLessonGoalRows(student);
+  return <details onToggle={event=>setOpen(event.currentTarget.open)} style={{ marginBottom:14, padding:"10px 12px", border:"1px solid #c7d2fe", borderRadius:12, background:"#f8faff", textAlign:"left" }}>
+    <summary style={{ color:"#3730a3", fontSize:13, fontWeight:800, cursor:"pointer" }}>Ders Hedefleri{rows.length ? " ("+rows.length+")" : ""}</summary>
+    {open && (rows.length ? LESSON_GOAL_RESULTS.map(result=>{
+      const matches=rows.filter(goal=>goal.status===result.value);
+      return <section key={result.value} style={{ marginTop:12 }}>
+        <h3 style={{ margin:"0 0 6px", color:"#334155", fontSize:12 }}>{result.label} ({matches.length})</h3>
+        {matches.length ? <ul style={{ listStyle:"none", margin:0, padding:0 }}>
+          {matches.map(goal=><li key={goal.key} style={{ marginBottom:6, padding:"8px 9px", border:"1px solid #e2e8f0", borderRadius:8, background:"#fff", overflowWrap:"anywhere" }}>
+            <p style={{ margin:0, fontSize:13, color:"#334155", whiteSpace:"pre-wrap" }}>{goal.text}</p>
+            <p style={{ margin:"4px 0 0", fontSize:11, color:"#64748b" }}>{[isValidDateValue(goal.date) ? fmtDate(goal.date) : "",goal.type === "normal" ? "Normal ders" : "Telafi dersi",goal.points+"/20"].filter(Boolean).join(" · ")}</p>
+          </li>)}
+        </ul> : null}
+      </section>;
+    }) : <p style={{ margin:"9px 0 0", fontSize:12, color:"#64748b" }}>Henüz ders hedefi kaydedilmedi.</p>)}
+  </details>;
+}
+
 function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={} }) {
   const [tab, setTab] = useState(initialTab);
   const [telafiSel, setTelafiSel] = useState(null);
@@ -6242,6 +6372,7 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
         ) : null}
         <ProgressChart student={student} />
         <PieceHistoryPanel key={student.id+"|"+pieceEditScope?.actorUserId+"|"+pieceEditScope?.branchId+"|"+pieceEditScope?.generation} student={student} scope={pieceEditScope} onAdd={()=>setShowPieceAdd(true)} onEdit={onPieceEdit} />
+        <LessonGoalsPanel key={student.id} student={student} />
         {student.odemeler && student.odemeler.length > 0 ? (
           <div style={{ background:"#fafafa", border:"1px solid #e5e7eb", borderRadius:10, padding:"10px 14px", marginBottom:14 }}>
             <button type="button" aria-expanded={paymentHistoryOpen} onClick={()=>setPaymentHistoryOpen(value=>!value)} style={{ width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", gap:8, background:"transparent", border:"none", padding:0, textAlign:"left", fontFamily:"inherit", fontSize:11, fontWeight:700, color:"#888", letterSpacing:1, cursor:"pointer" }}><span>Ödeme Geçmişi</span><span aria-hidden="true">{paymentHistoryOpen ? "▲" : "▼"}</span></button>
@@ -7012,10 +7143,11 @@ function msgDersDegerlendirmesiV200(student, record, type="normal") {
 
 function msgDersDegerlendirmesiV213(student, record, type="normal") {
   const b=record.lessonScoreBreakdown, isTelafi=type === "telafi";
+  const usesGoal=b.scoringVersion === LESSON_SCORING_V334;
   const date=isTelafi ? (telafiDoneAt(record)||telafiPlannedAt(record)) : record.date;
   const lines=[student.name+" için "+(isTelafi?"telafi dersi":"ders")+" değerlendirmesi:", date?"Ders tarihi: "+fmtMed(date):"", "",
     "Dersin temel odağı: "+(record.lessonFocus || "-"),
-    "Aktif ders süresi: "+(record.activeMinutes || 0)+" dakika ("+b.active+"/20)"];
+    "Aktif ders süresi: "+(record.activeMinutes || 0)+" dakika ("+b.active+"/"+(usesGoal ? 10 : 20)+")"];
   if (b.inactive) lines.push("Aktif ders süresi 0 olduğu için yeniden yönlendirme ve teknik değerlendirme uygulanmadı.");
   else {
     lines.push("Yeniden yönlendirme: "+(record.redirectionCount || 0)+" kez ("+b.redirection+"/10)", "Teknik değerlendirme: "+fmtNumber(b.technical)+"/40");
@@ -7026,7 +7158,9 @@ function msgDersDegerlendirmesiV213(student, record, type="normal") {
       lines.push("Parça takibi: "+technicalAnswerLabel(answers.tracking));
     }
   }
-  lines.push(b.homeworkApplicable ? "Önceki ödev: "+homeworkStatusLabel(record.evaluatedHomeworkStatus)+" ("+b.homework+"/30)" : "Önceki ödev: Bu ders için değerlendirilecek ödev yoktu");
+  lines.push(b.homeworkApplicable ? "Önceki ödev: "+homeworkStatusLabel(record.evaluatedHomeworkStatus)+" ("+b.homework+"/"+(usesGoal ? 20 : 30)+")" : "Önceki ödev: Bu ders için değerlendirilecek ödev yoktu");
+  const goal=usesGoal ? recordedLessonGoal(record) : null;
+  if (goal) lines.push("Ders hedefi sonucu: "+goal.label+" ("+goal.points+"/20)");
   lines.push("","Ders Verim Puanı: "+fmtNumber(storedLessonScore(record) ?? 0)+"/100");
   const teacherNote=lessonEvaluationTeacherNote(record,type);
   if (teacherNote) lines.push("","Öğretmen notu: "+teacherNote);
@@ -7035,7 +7169,7 @@ function msgDersDegerlendirmesiV213(student, record, type="normal") {
 }
 
 function msgDersDegerlendirmesi(student, record, type="normal") {
-  if (record?.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V213) return msgDersDegerlendirmesiV213(student,record,type);
+  if ([LESSON_SCORING_V213,LESSON_SCORING_V334].includes(record?.lessonScoreBreakdown?.scoringVersion)) return msgDersDegerlendirmesiV213(student,record,type);
   if (record?.lessonScoreBreakdown?.scoringVersion === LESSON_SCORING_V200) return msgDersDegerlendirmesiV200(student,record,type);
   const isTelafi = type === "telafi";
   const date = isTelafi ? (telafiDoneAt(record) || telafiPlannedAt(record)) : record?.date;
@@ -16705,6 +16839,10 @@ export default function App() {
     const intent = normalLessonEvaluationIntent(sourceStudent,lid,detail,actionOptions.correctionReason);
     if (!intent.lesson || !intent.evaluation.lessonFocus) {
       pop("Ders değerlendirme bilgileri eksik; kayıt gönderilmedi.",7000);
+      return false;
+    }
+    if (intent.evaluation.scoringVersion === LESSON_SCORING_V334 && !scoreForEvaluation(intent.evaluation)) {
+      pop("Ders puanı ve hedef bilgileri doğrulanamadı; kayıt gönderilmedi.",7000);
       return false;
     }
     if (intent.expectedOperationKind === "corrected" && !intent.correctionReason) {
