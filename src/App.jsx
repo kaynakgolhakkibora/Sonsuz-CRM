@@ -3218,10 +3218,52 @@ function sentPeriodSummaryRows(students) {
   });
 }
 
+function isPeriodGoalEvaluation(evaluation) {
+  return evaluation?.modelVersion === 336;
+}
+
+function periodGoalLessonIds(info) {
+  const ids = info?.lessonIds || [];
+  return ids.length === info?.packageSize && ids.every(id => typeof id === "string" && id.trim()) && new Set(ids).size === ids.length
+    ? [...ids].sort() : [];
+}
+
+function periodGoalLessonKey(info) {
+  const ids = periodGoalLessonIds(info);
+  return ids.length ? JSON.stringify(ids) : "";
+}
+
+function periodGoalInfoForAttendance(student, lesson) {
+  if (!student || !lesson?.id || lesson.status === "completed") return null;
+  const matches = [...customPackageInfos(student), ...regularPackageInfos(student)]
+    .filter(info => info.complete && periodGoalLessonIds(info).includes(lesson.id));
+  const info = matches.length === 1 ? matches[0] : null;
+  return info && !periodEvaluationInfo(student, info)
+    && !packageEvaluationLessons(student, info).some(item => item.status === "completed") ? info : null;
+}
+
+function periodGoalActiveInfo(student) {
+  if (!student) return null;
+  const open = [...customPackageInfos(student), ...regularPackageInfos(student)]
+    .filter(info => info.complete && periodGoalLessonKey(info) && !periodEvaluationInfo(student, info))
+    .sort((a,b) => new Date(a.start) - new Date(b.start));
+  return open.find(info => packageEvaluationLessons(student, info).some(item => item.status === "upcoming"))
+    || open.filter(info => packageEvaluationStats(student, info)?.newEvaluationEligible).at(-1) || null;
+}
+
+function periodGoalLogsForInfo(student, info) {
+  const identity = periodGoalLessonKey(info);
+  if (!identity) return [];
+  return (student?.package_summary_logs || []).filter(log => isPeriodGoalEvaluation(log.evaluation)
+    && Array.isArray(log.periodGoalLessonIds) && JSON.stringify([...log.periodGoalLessonIds].sort()) === identity);
+}
+
 function summarySentInfo(student, info) {
   const key = packageSummaryKey(info);
   if (!key) return null;
-  return (student.package_summary_logs || []).find(log => log.packageKey === key) || null;
+  const goalLogs = periodGoalLogsForInfo(student, info);
+  if (goalLogs.length) return goalLogs.length === 1 ? goalLogs[0] : null;
+  return (student.package_summary_logs || []).find(log => log.packageKey === key && !isPeriodGoalEvaluation(log.evaluation)) || null;
 }
 
 function packageEvaluationLessons(student, info) {
@@ -3262,6 +3304,121 @@ function periodEvaluationInfo(student, info) {
 
 function periodEvaluationScore(attendanceScore, lessonAverage, pieceScore) {
   return roundedScore(((Number(attendanceScore)||0) + (Number(lessonAverage)||0) + (Number(pieceScore)||0)) / 3);
+}
+
+function periodGoalRequestError(error) {
+  const message = String(error?.message || "");
+  if (error?.code === "PGRST202") return "Dönem hedefleri için V336 veritabanı kurulumu gerekiyor.";
+  if (/PERIOD_GOALS_(?:STALE_STUDENT|STALE_GOALS|PERIOD_CHANGED|ALREADY_EVALUATED|NOT_EVALUATED)/.test(message))
+    return "Dönem veya hedefler değişti. Pencereyi kapatıp güncel kaydı yeniden açın.";
+  if (message.includes("PERIOD_GOALS_NEXT_CLOSED")) return "Sonraki dönem değerlendirilmiş. Kaydetmek için taşıma seçimini kaldırın.";
+  if (message.includes("PERIOD_GOALS_NEXT_FULL")) return "Sonraki dönemde hedef sınırı dolu. Taşınacak hedef sayısını azaltın.";
+  if (message.includes("PERIOD_GOALS_NO_CHANGE")) return "Kaydetmek için bir hedef sonucunu değiştirin.";
+  if (message.includes("PERIOD_GOALS_NOT_ELIGIBLE")) return "Değerlendirme için normal ders kayıtlarını kontrol edin.";
+  if (message.includes("PERIOD_GOALS_INVALID_INPUT")) return "Hedef metinlerini ve sonuçlarını kontrol edin.";
+  return "Dönem hedefi kaydı doğrulanamadı. Bağlantıyı ve aktif şubeyi kontrol edin.";
+}
+
+function usePeriodGoalContext(student, info, scopeRef, runWrite, updateStudent) {
+  const scope = scopeRef.current;
+  const scopeKey = pieceUpdateScopeKey(scope);
+  const identity = periodGoalLessonKey(info);
+  const studentId = student?.id;
+  const branchId = student?.branch_id;
+  const ready = !!(scope.ready && info?.complete && identity && studentId && branchId === scope.branchId);
+  const key = ready ? JSON.stringify([scopeKey, studentId, identity]) : "";
+  const [read, setRead] = useState(null);
+  const [attempt, setAttempt] = useState(0);
+  const pending = useRef(null);
+  const writing = useRef(false);
+  const activeKey = useRef(key);
+  activeKey.current = key;
+  const recordVersion = student?.record_version;
+  const current = () => !!key && activeKey.current === key && scopeRef.current.ready && pieceUpdateScopeKey(scopeRef.current) === scopeKey;
+  const validState = state => state?.periodKey && Number.isInteger(state.revision) && state.revision >= 0
+    && Number.isInteger(state.recordVersion) && state.recordVersion >= 0 && typeof state.deferred === "boolean"
+    && Array.isArray(state.goals) && Array.isArray(state.lessonIds) && JSON.stringify([...state.lessonIds].sort()) === identity;
+
+  useEffect(() => {
+    if (pending.current && pending.current.key !== key) pending.current = null;
+    if (!key) return;
+    let active = true;
+    setRead(previous => ({key,loading:true,state:previous?.key === key ? previous.state : undefined}));
+    timedSingleLessonRequest(() => supabase.rpc("read_period_goals_v336", {
+      p_student_id:studentId, p_branch_id:branchId, p_lesson_ids:JSON.parse(identity),
+    })).then(async ({ data, error }) => {
+      if (!active || !current()) return;
+      if (error || !validState(data)) {
+        setRead({key,error:periodGoalRequestError(error)});
+        return;
+      }
+      if (data.recordVersion > (recordVersion ?? -1)) {
+        const fresh = await timedSingleLessonRequest(() => supabase.from("students").select("*")
+          .eq("id",studentId).eq("branch_id",branchId).single());
+        if (!active || !current()) return;
+        const row = fresh.data;
+        if (fresh.error || row?.id !== studentId || row.branch_id !== branchId || !Number.isInteger(row.record_version)
+          || row.record_version < data.recordVersion || !Array.isArray(row.schedule) || !Array.isArray(row.package_summary_logs)) {
+          setRead({key,error:"Güncel öğrenci kaydı doğrulanamadı. Dönemi yeniden yükleyin."});
+          return;
+        }
+        updateStudent(row);
+        if (row.record_version > data.recordVersion) {
+          setRead({key,error:"Öğrenci kaydı değişti. Dönemi yeniden yükleyin."});
+          return;
+        }
+      }
+      setRead({key,state:data});
+    });
+    return () => { active = false; };
+  }, [key, recordVersion, attempt]);
+
+  if (!info) return null;
+  const context = ready && read?.key === key ? read : ready ? {loading:true} : {
+    error:"Dönem hedeflerini açmak için dönem kaydının ve bağlantının doğrulanması gerekiyor.",
+  };
+  const save = async (action, payload, sourceLog) => {
+    const fail = error => ({ok:false,error});
+    if (!current() || context.loading || context.error || !context.state) return fail("Dönem kaydı okunuyor. Biraz sonra yeniden deneyin.");
+    if (writing.current) return fail("Dönem hedefi kaydı doğrulanıyor.");
+    if (sourceLog && context.state.recordVersion !== recordVersion) return fail("Dönem değişti. Pencereyi güncel kayıttan yeniden açın.");
+    const intent = {studentId,branchId,action,lessonIds:JSON.parse(identity),goals:[],carryIds:[],...payload};
+    const signature = JSON.stringify(canonicalJson(intent));
+    if (pending.current?.key === key && pending.current.signature !== signature)
+      return fail("Önceki kayıt henüz doğrulanmadı. Aynı bilgilerle yeniden deneyin veya pencereyi kapatıp güncel kaydı açın.");
+    const request = pending.current?.key === key ? pending.current.request : {
+      ...intent, operationId:globalThis.crypto.randomUUID(),
+      expectedGoalRevision:context.state.revision, expectedRecordVersion:context.state.recordVersion,
+    };
+    pending.current = {key,signature,request};
+    writing.current = true;
+    try {
+      const { data, error } = await runWrite(() => timedSingleLessonRequest(() =>
+        supabase.rpc("write_period_goals_v336", {p_request:request})));
+      if (!current()) return fail("Oturum veya dönem değişti. Kaydı ilgili öğrencide kontrol edin.");
+      if (error) {
+        if (/PERIOD_GOALS_/.test(String(error.message || "")) || error.code === "PGRST202") pending.current = null;
+        return fail(periodGoalRequestError(error));
+      }
+      if (data?.operationId !== request.operationId || !validState(data.state)) return fail(periodGoalRequestError());
+      if (action === "close" || action === "correct") {
+        const row = data.student;
+        if (row?.id !== studentId || row.branch_id !== branchId || !Number.isInteger(row.record_version)
+          || !isPeriodGoalEvaluation(data.log?.evaluation)
+          || !periodGoalLogsForInfo(row, info).some(log => JSON.stringify(canonicalJson(log)) === JSON.stringify(canonicalJson(data.log))))
+          return fail(periodGoalRequestError());
+        updateStudent(row);
+      }
+      pending.current = null;
+      setRead({key,state:data.state});
+      return {ok:true};
+    } catch {
+      return fail(periodGoalRequestError());
+    } finally {
+      writing.current = false;
+    }
+  };
+  return {...context,key,info,retry:()=>setAttempt(previous=>previous+1),save};
 }
 
 function recordedLessonGoal(record) {
@@ -3316,21 +3473,19 @@ function studentPieceHistory(student) {
 }
 
 function invalidatePeriodEvaluationForLesson(student, lessonId) {
-  if (!student || !lessonId) return student;
-  const info = [...customPackageInfos(student), ...regularPackageInfos(student)].find(item => (item.lessonIds || []).includes(lessonId));
-  const key = packageSummaryKey(info);
+  const key = invalidatedPackageKeyForLesson(student, lessonId);
   if (!key) return student;
-  const logs = student.package_summary_logs || [];
-  if (!logs.some(log => log.packageKey === key && log.evaluation)) return student;
-  return { ...student, package_summary_logs:logs.filter(log => log.packageKey !== key) };
+  return { ...student, package_summary_logs:(student.package_summary_logs || []).filter(log => log.packageKey !== key) };
 }
 
 function invalidatedPackageKeyForLesson(student, lessonId) {
   if (!student || !lessonId) return "";
   const info = [...customPackageInfos(student), ...regularPackageInfos(student)].find(item => (item.lessonIds || []).includes(lessonId));
+  const goalLogs = periodGoalLogsForInfo(student, info);
+  if (goalLogs.length === 1) return goalLogs[0].packageKey;
   const key = packageSummaryKey(info);
   if (!key) return "";
-  return (student.package_summary_logs || []).some(log => log.packageKey === key && log.evaluation) ? key : "";
+  return (student.package_summary_logs || []).some(log => log.packageKey === key && log.evaluation && !isPeriodGoalEvaluation(log.evaluation)) ? key : "";
 }
 
 function normalLessonEvaluationIntent(student, lessonId, detail={}, correctionReason="") {
@@ -4457,7 +4612,7 @@ function MakeupCancellationReasonOptions({ value, onChange, disabled=false }) {
   </fieldset>;
 }
 
-function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluationMessage, saving=false, corrected=false }) {
+function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluationMessage, saving=false, corrected=false, periodGoalPrompt=false, periodGoalContext, onPeriodGoalsSave }) {
   const lesson = lessonId ? student.schedule.find(l=>l.id===lessonId) : student.schedule.find(l=>l.status==="upcoming");
   const previousHomework = homeworkForLessonCheck(student, lesson);
   const lessonCheckRef = homeworkCheckRef("lesson", lesson?.id);
@@ -4474,6 +4629,19 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
   const [correctionReason, setCorrectionReason] = useState("");
   const [formError, setFormError] = useState("");
   const correctionReasonRef = useRef(null);
+  const [periodGoalSaving,setPeriodGoalSaving]=useState(false);
+  const periodGoalWritingRef=useRef(false);
+  const saveFirstPeriodGoals=async (action,payload)=>{
+    if (periodGoalWritingRef.current || !onPeriodGoalsSave) return {ok:false,error:"Dönem hedefi kaydı doğrulanıyor."};
+    periodGoalWritingRef.current=true;
+    setPeriodGoalSaving(true);
+    try {
+      return await onPeriodGoalsSave(action,payload);
+    } finally {
+      periodGoalWritingRef.current=false;
+      setPeriodGoalSaving(false);
+    }
+  };
   const [evaluationContext]=useState(()=>({
     scoringVersion:lessonEvaluationScoringVersion(lesson),
     instrument:isVersionedLessonScoring(lesson?.lessonScoreBreakdown?.scoringVersion) ? lesson.lessonScoreBreakdown.instrument : student.instrument,
@@ -4546,7 +4714,9 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
   );
 
   return (
-    <Sheet title={student.name} subtitle={lesson ? fmtDate(lesson.date)+" - "+lessonTime(student, lesson) : ""} onClose={onClose} onBack={onBack}>
+    <Sheet title={student.name} subtitle={lesson ? fmtDate(lesson.date)+" - "+lessonTime(student, lesson) : ""}
+      onClose={()=>{if (!periodGoalWritingRef.current) onClose?.();}}
+      onBack={onBack ? ()=>{if (!periodGoalWritingRef.current) onBack();} : null}>
       {corrected ? <div style={{ display:"flex", justifyContent:"flex-end", marginBottom:12 }}><CorrectedPill /></div> : null}
       {step === "main" && <>
         {lesson && lesson.status !== "upcoming" ? (
@@ -4647,6 +4817,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
       </>}
       {step === "attended" && <>
         <p style={{ fontSize:13, color:"#666", marginBottom:12 }}>Ders verim bilgilerini gir.</p>
+        {periodGoalPrompt ? <FirstPeriodGoalPrompt key={periodGoalContext?.key || lesson?.id} context={periodGoalContext} onSave={onPeriodGoalsSave ? saveFirstPeriodGoals : null} disabled={saving} /> : null}
         {homeworkToEvaluate ? <div style={{ background:"#fffbeb", border:`1px solid ${formError && !homeworkStatus?"#ef4444":"#fde68a"}`, borderRadius:12, padding:"11px 12px", marginBottom:14 }}>
           <p style={{ margin:0, fontSize:11, fontWeight:800, color:"#92400e", letterSpacing:.5 }}>ÖNCEKİ ÖDEV KONTROLÜ</p>
           <p style={{ margin:"5px 0 10px", fontSize:13, color:"#78350f", whiteSpace:"pre-wrap" }}>{homeworkToEvaluate.homework}</p>
@@ -4693,8 +4864,8 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
         </> : null}
         {scorePreview ? <p style={{fontSize:16,fontWeight:800,color:"#065f46"}}>Ders puanı: {fmtNumber(scorePreview.total)}/100</p> : null}
         {formError ? <p style={{ margin:"8px 0 0", fontSize:12, color:"#dc2626", fontWeight:800 }}>{formError}</p> : null}
-        <Btn bg="#10b981" disabled={saving} onClick={() => {
-          if (saving) return;
+        <Btn bg="#10b981" disabled={saving || periodGoalSaving} onClick={() => {
+          if (saving || periodGoalWritingRef.current) return;
           const duration = getLessonDuration(student, lesson);
           if (homeworkToEvaluate && !homeworkStatus) { setFormError("Ödev durumunu seçin."); return; }
           if (activeMinutes === "" || (isNewEvaluation ? Number(activeMinutes) : parseInt(activeMinutes)) < 0 || (isNewEvaluation ? Number(activeMinutes) : parseInt(activeMinutes)) > duration) { setFormError("Geçerli aktif ders süresi girin."); return; }
@@ -4728,7 +4899,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
             evaluatedHomework:homeworkToEvaluate?.homework || "",
           }, lessonId || lesson?.id, { correctionReason:correctionRequired ? correctionReason.trim() : "" });
         }}>{saving ? "Kaydediliyor..." : "Katılımı Kaydet"}</Btn>
-        <Btn bg="#111" outline disabled={saving} onClick={() => { if (!saving) reset("main"); }}>Geri</Btn>
+        <Btn bg="#111" outline disabled={saving || periodGoalSaving} onClick={() => { if (!saving && !periodGoalWritingRef.current) reset("main"); }}>Geri</Btn>
       </>}
       {step === "yapildi" && <>
         <p style={{ fontSize:13, color:"#666", marginBottom:12 }}>Neden yapıldı sayılıyor?</p>
@@ -6245,7 +6416,140 @@ function LessonGoalsPanel({ student }) {
   </details>;
 }
 
-function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={} }) {
+const PERIOD_GOAL_FORM_RESULTS = [
+  { value:"reached", label:"Ulaşıldı", score:100 },
+  { value:"partial", label:"Kısmen ulaşıldı", score:50 },
+  { value:"not_reached", label:"Ulaşılmadı", score:0 },
+];
+const PERIOD_GOAL_FORM_MAX_GOALS = 50;
+const PERIOD_GOAL_FORM_MAX_LENGTH = 300;
+const PERIOD_GOAL_BOX = { marginBottom:14, padding:"10px 12px", border:"1px solid #e9d5ff", borderRadius:12, background:"#faf5ff" };
+
+function emptyPeriodGoalDraft() {
+  return { id:uid(), text:"", status:"" };
+}
+
+function PeriodGoalFields({ goals, onChange, savedGoals, results=false, lockedText=false, adding=true, carryIds, onCarryChange, disabled=false }) {
+  const fieldId=useId();
+  const changeGoal=(id,changes)=>onChange(goals.map(goal=>goal.id===id ? {...goal,...changes} : goal));
+  return <>
+    {goals.map((goal,index)=>{
+      const id=fieldId+"-"+goal.id;
+      const removable=goals.length > 1 && !savedGoals.some(saved=>saved.id===goal.id);
+      return <div key={goal.id} style={{ marginBottom:10, padding:"8px 10px", background:"#fff", border:"1px solid #e9d5ff", borderRadius:10 }}>
+        <label style={{ ...LBL, marginTop:0 }} htmlFor={id}>Hedef {index+1}</label>
+        <textarea id={id} style={{ ...INP, resize:"vertical", minHeight:62 }} rows={2} maxLength={PERIOD_GOAL_FORM_MAX_LENGTH}
+          value={goal.text} placeholder="Örn. Sağ el parmak numaralarını öğrenmek" disabled={disabled} readOnly={lockedText}
+          onChange={event=>changeGoal(goal.id,{text:event.target.value})} />
+        {results ? <>
+          <label style={LBL} htmlFor={id+"-result"}>Hedef {index+1} sonucu</label>
+          <select id={id+"-result"} style={INP} value={goal.status || ""} disabled={disabled} onChange={event=>{
+            const status=event.target.value;
+            changeGoal(goal.id,{status});
+            if (status!=="partial" && status!=="not_reached") onCarryChange?.(ids=>ids.filter(id=>id!==goal.id));
+          }}>
+            <option value="">Seçin</option>
+            {PERIOD_GOAL_FORM_RESULTS.map(result=><option key={result.value} value={result.value}>{result.label} · {result.score}/100</option>)}
+          </select>
+          {onCarryChange && (goal.status==="partial" || goal.status==="not_reached") ? <label style={{ display:"flex", alignItems:"center", gap:8, marginTop:10, fontSize:13, color:"#5b21b6" }}>
+            <input type="checkbox" checked={carryIds.includes(goal.id)} disabled={disabled} onChange={event=>{
+              const checked=event.target.checked;
+              onCarryChange(ids=>checked ? [...ids,goal.id] : ids.filter(id=>id!==goal.id));
+            }} />
+            Sonraki döneme taşı
+          </label> : null}
+        </> : null}
+        {removable ? <button type="button" disabled={disabled} onClick={()=>{
+          onChange(goals.filter(item=>item.id!==goal.id));
+          onCarryChange?.(ids=>ids.filter(id=>id!==goal.id));
+        }} style={{ background:"transparent", color:"#6d28d9", border:0, padding:"8px 0 0", fontFamily:"inherit", fontSize:12, fontWeight:700 }}>Hedef {index+1} taslağını çıkar</button> : null}
+      </div>;
+    })}
+    {adding ? <Btn bg="#7e22ce" outline disabled={disabled || goals.length >= PERIOD_GOAL_FORM_MAX_GOALS} onClick={()=>onChange([...goals,emptyPeriodGoalDraft()])}>Hedef Ekle</Btn> : null}
+  </>;
+}
+
+function PeriodGoalReadStatus({ context }) {
+  if (context?.error) return <>
+    <p role="alert" style={{ fontSize:12, color:"#b91c1c" }}>{context.error}</p>
+    {context.retry ? <Btn bg="#7e22ce" outline onClick={context.retry}>Yeniden Yükle</Btn> : null}
+  </>;
+  return <p role="status" style={{ fontSize:12, color:"#64748b" }}>Dönem hedefleri yükleniyor…</p>;
+}
+
+function PeriodGoalPlanningForm({ state, onSave, disabled=false, onCancel, onComplete, allowDefer=false }) {
+  const [source]=useState(()=>state);
+  const savedGoals=source.goals;
+  const [goals,setGoals]=useState(()=>savedGoals.length ? savedGoals : [emptyPeriodGoalDraft()]);
+  const [busyAction,setBusyAction]=useState("");
+  const [error,setError]=useState("");
+  const busyRef=useRef(false);
+  const stale=source.revision!==state.revision;
+  const submit=async action=>{
+    if (busyRef.current || disabled || stale || !onSave) return;
+    const updates=goals.map(goal=>({id:goal.id,text:goal.text.trim()}));
+    if (action==="save" && updates.some(goal=>!goal.text || goal.text.length>PERIOD_GOAL_FORM_MAX_LENGTH)) {
+      setError("Her hedefi en fazla 300 karakterle yazın.");
+      return;
+    }
+    busyRef.current=true;
+    setBusyAction(action);
+    setError("");
+    try {
+      const response=await onSave(action,action==="save" ? {goals:updates} : {});
+      if (response?.ok) onComplete(action);
+      else setError(response?.error || "Dönem hedefi kaydı doğrulanamadı. Aynı bilgilerle yeniden deneyin.");
+    } catch {
+      setError("Dönem hedefi kaydı doğrulanamadı. Aynı bilgilerle yeniden deneyin.");
+    } finally {
+      busyRef.current=false;
+      setBusyAction("");
+    }
+  };
+  return <>
+    <PeriodGoalFields goals={goals} savedGoals={savedGoals} disabled={disabled || stale || !!busyAction} onChange={value=>{setGoals(value);setError("");}} />
+    {error ? <p role="alert" style={{ fontSize:12, color:"#b91c1c" }}>{error}</p> : null}
+    {stale && !busyAction ? <p role="alert" style={{ fontSize:12, color:"#b91c1c" }}>Dönem hedefleri değişti. Güncel hedefleri görmek için bu alanı yeniden açın.</p> : null}
+    <Btn bg="#7e22ce" disabled={disabled || stale || !!busyAction || !onSave || !goals.some(goal=>goal.text.trim())} onClick={()=>submit("save")}>{busyAction==="save" ? "Kaydediliyor…" : "Dönem Hedeflerini Kaydet"}</Btn>
+    {allowDefer ? <Btn bg="#7e22ce" outline disabled={disabled || stale || !!busyAction || !onSave} onClick={()=>submit("defer")}>{busyAction==="defer" ? "Kaydediliyor…" : "Dönem sonunda sor"}</Btn> : null}
+    {onCancel ? <Btn bg="#111" outline disabled={disabled || !!busyAction} onClick={onCancel}>Vazgeç</Btn> : null}
+  </>;
+}
+
+function FirstPeriodGoalPrompt({ context, onSave, disabled }) {
+  const [completed,setCompleted]=useState("");
+  const state=context?.state;
+  if (completed) return <p role="status" style={{ ...PERIOD_GOAL_BOX, color:"#5b21b6", fontSize:13 }}>{completed==="defer" ? "Dönem sonunda sorulacak." : "Dönem hedefleri kaydedildi."}</p>;
+  if (state && (state.deferred || state.goals.length)) return null;
+  return <section style={PERIOD_GOAL_BOX}>
+    <h3 style={{ margin:"0 0 10px", color:"#5b21b6", fontSize:14 }}>Bu dönemin hedefi ne?</h3>
+    {state ? <PeriodGoalPlanningForm state={state} onSave={onSave} onComplete={setCompleted} disabled={disabled || !!context.loading || !!context.error} allowDefer /> : null}
+    {context?.loading || context?.error || !state ? <PeriodGoalReadStatus context={context} /> : null}
+  </section>;
+}
+
+function PeriodGoalsPanel({ context, onSave }) {
+  const [editing,setEditing]=useState(false);
+  const [saved,setSaved]=useState(false);
+  const state=context?.state;
+  if (!context) return null;
+  return <details style={PERIOD_GOAL_BOX}>
+    <summary style={{ color:"#5b21b6", fontSize:13, fontWeight:800, cursor:"pointer" }}>Dönem Hedefleri{state?.goals?.length ? " ("+state.goals.length+")" : ""}</summary>
+    {context.info?.donem ? <p style={{ margin:"10px 0", fontSize:12, color:"#64748b" }}>{context.info.donem}</p> : null}
+    {editing && state ? <PeriodGoalPlanningForm state={state} onSave={onSave} disabled={!!context.loading || !!context.error}
+      onCancel={()=>setEditing(false)} onComplete={()=>{setEditing(false);setSaved(true);}} />
+    : state ? <div style={{ marginTop:10 }}>
+      {state.goals.length ? <ul style={{ padding:"0 0 0 18px", color:"#334155", fontSize:13 }}>
+        {state.goals.map(goal=><li key={goal.id} style={{ marginBottom:6, whiteSpace:"pre-wrap", overflowWrap:"anywhere" }}>{goal.text}</li>)}
+      </ul> : <p style={{ fontSize:12, color:"#64748b" }}>{state.deferred ? "Dönem sonunda sorulacak." : "Henüz dönem hedefi kaydedilmedi."}</p>}
+      {onSave ? <Btn bg="#7e22ce" outline disabled={!!context.loading || !!context.error} onClick={()=>{setSaved(false);setEditing(true);}}>{state.goals.length ? "Hedefleri Düzenle" : "Hedef Ekle"}</Btn> : null}
+      {saved ? <p role="status" style={{ fontSize:12, color:"#047857" }}>Dönem hedefleri kaydedildi.</p> : null}
+    </div> : null}
+    {context.loading || context.error || !state ? <PeriodGoalReadStatus context={context} /> : null}
+  </details>;
+}
+
+function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
   const [tab, setTab] = useState(initialTab);
   const [telafiSel, setTelafiSel] = useState(null);
   const [shiftSel, setShiftSel] = useState(null);
@@ -6373,6 +6677,7 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
         <ProgressChart student={student} />
         <PieceHistoryPanel key={student.id+"|"+pieceEditScope?.actorUserId+"|"+pieceEditScope?.branchId+"|"+pieceEditScope?.generation} student={student} scope={pieceEditScope} onAdd={()=>setShowPieceAdd(true)} onEdit={onPieceEdit} />
         <LessonGoalsPanel key={student.id} student={student} />
+        {periodGoalContext ? <PeriodGoalsPanel key={periodGoalContext.key || student.id+"|"+packageSummaryKey(periodGoalContext.info)} context={periodGoalContext} onSave={onPeriodGoalsSave} /> : null}
         {student.odemeler && student.odemeler.length > 0 ? (
           <div style={{ background:"#fafafa", border:"1px solid #e5e7eb", borderRadius:10, padding:"10px 14px", marginBottom:14 }}>
             <button type="button" aria-expanded={paymentHistoryOpen} onClick={()=>setPaymentHistoryOpen(value=>!value)} style={{ width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", gap:8, background:"transparent", border:"none", padding:0, textAlign:"left", fontFamily:"inherit", fontSize:11, fontWeight:700, color:"#888", letterSpacing:1, cursor:"pointer" }}><span>Ödeme Geçmişi</span><span aria-hidden="true">{paymentHistoryOpen ? "▲" : "▼"}</span></button>
@@ -7205,8 +7510,14 @@ function msgDonemDegerlendirmesi(student, info, log) {
     "",
     "Derse katılım: "+fmtNumber(evaluation.attendanceScore)+"/100 ("+evaluation.attendedLessonCount+"/"+evaluation.expectedLessonCount+" ders)",
     "Dönem derslerinin ortalaması: "+fmtNumber(evaluation.lessonAverage)+"/100",
-    ...(evaluation.pieceName ? ["Parça: "+evaluation.pieceName] : []),
-    "Parça sonucu: "+displayPieceResult(evaluation.pieceResult, evaluation.pieceLabel)+" ("+evaluation.pieceScore+"/100)",
+    ...(isPeriodGoalEvaluation(evaluation) ? [
+      "", "Dönem hedefleri:",
+      ...(evaluation.goals || []).map(goal => "• "+goal.text+" · "+lessonGoalResult(goal.status)?.label+" ("+fmtNumber(goal.score)+"/100)"),
+      "Dönem hedeflerinin ortalaması: "+fmtNumber(evaluation.goalScore)+"/100",
+    ] : [
+      ...(evaluation.pieceName ? ["Parça: "+evaluation.pieceName] : []),
+      "Parça sonucu: "+displayPieceResult(evaluation.pieceResult, evaluation.pieceLabel)+" ("+evaluation.pieceScore+"/100)",
+    ]),
     "",
     "Dönem Değerlendirme Puanı: "+fmtNumber(evaluation.periodScore)+"/100",
     "",
@@ -7519,6 +7830,81 @@ function DonemDegerlendirmeSheet({ student, info, onClose, onSave }) {
   </Sheet>;
 }
 
+function PeriodGoalEvaluationSheet({ student, info, goalContext, onClose, onSave, correction=false, sourceEvaluation }) {
+  const title=correction ? "Dönem Değerlendirmesini Düzelt" : "Dönemi Değerlendir";
+  const subtitle=student.name+(info?.donem ? " · "+info.donem : "");
+  if (!goalContext?.state) return <Sheet title={title} subtitle={subtitle} onClose={onClose}>
+    <PeriodGoalReadStatus context={goalContext} />
+    <Btn bg="#111" outline onClick={onClose}>Kapat</Btn>
+  </Sheet>;
+  const stats=correction ? sourceEvaluation : packageEvaluationStats(student,info);
+  return <PeriodGoalEvaluationForm title={title} subtitle={subtitle} context={goalContext} stats={stats}
+    correction={correction} onClose={onClose} onSave={onSave} />;
+}
+
+function PeriodGoalEvaluationForm({ title, subtitle, context, stats, correction, onClose, onSave }) {
+  const [source]=useState(()=>context.state);
+  const [savedGoals]=useState(()=>correction ? stats?.goals || [] : source.goals);
+  const [goals,setGoals]=useState(()=>savedGoals.length ? savedGoals : [emptyPeriodGoalDraft()]);
+  const [carryIds,setCarryIds]=useState(()=>source.carryIds || []);
+  const [reason,setReason]=useState("");
+  const [error,setError]=useState("");
+  const [busy,setBusy]=useState(false);
+  const busyRef=useRef(false);
+  const reasonId=useId();
+  const stale=source.revision!==context.state.revision;
+  const disabled=busy || stale || !!context.loading || !!context.error;
+  const graded=goals.map(goal=>PERIOD_GOAL_FORM_RESULTS.find(result=>result.value===goal.status));
+  const goalAverage=goals.length && graded.every(Boolean) ? roundedScore(graded.reduce((total,result)=>total+result.score,0)/goals.length) : null;
+  const total=stats && goalAverage!==null ? periodEvaluationScore(stats.attendanceScore,stats.lessonAverage,goalAverage) : null;
+  const changed=goals.some((goal,index)=>goal.status!==savedGoals[index]?.status);
+  const close=()=>{ if (!busyRef.current) onClose(); };
+  const submit=async ()=>{
+    if (busyRef.current || disabled) return;
+    const completed=goals.map(goal=>({id:goal.id,text:goal.text.trim(),status:goal.status}));
+    if (completed.some(goal=>!goal.text || goal.text.length>PERIOD_GOAL_FORM_MAX_LENGTH)) { setError("Her hedefi en fazla 300 karakterle yazın."); return; }
+    if (goalAverage===null) { setError("Her hedefin sonucunu seçin."); return; }
+    if (!stats || (!correction && !stats.newEvaluationEligible)) { setError("Bu dönemin normal ders puanları doğrulanamadı."); return; }
+    if (correction && (!reason.trim() || reason.trim().length>500 || !changed)) { setError("Bir hedef sonucunu değiştirip düzeltme nedenini yazın."); return; }
+    busyRef.current=true;
+    setBusy(true);
+    setError("");
+    try {
+      const response=await onSave({goals:completed,carryIds:correction ? [] : carryIds,...(correction ? {reason:reason.trim()} : {})});
+      if (!response?.ok) setError(response?.error || "Dönem değerlendirmesi doğrulanamadı. Aynı bilgilerle yeniden deneyin.");
+    } catch {
+      setError("Dönem değerlendirmesi doğrulanamadı. Aynı bilgilerle yeniden deneyin.");
+    } finally {
+      busyRef.current=false;
+      setBusy(false);
+    }
+  };
+  return <Sheet title={title} subtitle={subtitle} onClose={close}>
+    {stats ? <div style={{ display:"grid", gridTemplateColumns:"repeat(2,minmax(0,1fr))", gap:9, marginBottom:14 }}>
+      <MiniMetric label="Katılım" value={fmtNumber(stats.attendanceScore)+"/100"} tone="info" />
+      <MiniMetric label="Ders Ortalaması" value={fmtNumber(stats.lessonAverage)+"/100"} tone="special" />
+    </div> : null}
+    {!correction && stats ? <p style={{ margin:"0 0 14px", fontSize:12, color:"#64748b" }}>{stats.attendedLessons.length}/{stats.expectedLessonCount} normal derse katıldı · Ortalama {stats.scoredLessons.length} puanlı normal dersten hesaplandı.</p> : null}
+    <h3 style={{ fontSize:14, color:"#5b21b6" }}>{savedGoals.length ? "Dönem Hedefleri" : "Bu dönemin hedefi ne?"}</h3>
+    <PeriodGoalFields goals={goals} savedGoals={savedGoals} disabled={disabled} results lockedText={correction || !!savedGoals.length} adding={!correction && !savedGoals.length}
+      onChange={value=>{setGoals(value);setError("");}} carryIds={carryIds} onCarryChange={correction ? null : setCarryIds} />
+    {correction ? <>
+      <label style={LBL} htmlFor={reasonId}>Düzeltme nedeni</label>
+      <textarea id={reasonId} style={{ ...INP, resize:"vertical" }} rows={3} maxLength={500} value={reason} disabled={disabled}
+        onChange={event=>{setReason(event.target.value);setError("");}} />
+    </> : null}
+    {total!==null ? <div style={{ margin:"14px 0", background:"#ecfdf5", border:"1px solid #a7f3d0", borderRadius:12, padding:"12px 14px" }} aria-live="polite">
+      <p style={{ margin:0, fontSize:13, color:"#065f46" }}>Dönem hedefleri ortalaması · {fmtNumber(goalAverage)}/100</p>
+      <p style={{ margin:"5px 0 0", fontSize:18, color:"#065f46", fontWeight:800 }}>Dönem puanı · {fmtNumber(total)}/100</p>
+    </div> : null}
+    {context.loading || context.error ? <PeriodGoalReadStatus context={context} /> : null}
+    {stale && !busy ? <p role="alert" style={{ fontSize:12, color:"#b91c1c" }}>Dönem hedefleri değişti. Güncel hedefleri görmek için değerlendirmeyi yeniden açın.</p> : null}
+    {error ? <p role="alert" style={{ fontSize:12, color:"#b91c1c" }}>{error}</p> : null}
+    <Btn bg="#7e22ce" disabled={disabled || (correction && (!changed || !reason.trim()))} onClick={submit}>{busy ? "Kaydediliyor…" : correction ? "Düzeltmeyi Kaydet" : "Değerlendirmeyi Kaydet"}</Btn>
+    <Btn bg="#111" outline disabled={busy} onClick={close}>Kapat</Btn>
+  </Sheet>;
+}
+
 function sentPeriodSummaryStudentGroups(rows) {
   const groups = new Map();
   (rows || []).forEach(row => {
@@ -7636,7 +8022,7 @@ function BekleyenDonemDegerlendirmeleri({ rows, onStudentClick, onEvaluate, onSu
         <div style={{ flex:"1 1 210px", minWidth:0, textAlign:"left" }}>
           <button type="button" onClick={()=>onStudentClick(student)} style={{ padding:0, border:"none", background:"transparent", textAlign:"left", fontFamily:"inherit", fontWeight:700, fontSize:14, color:"#111", cursor:"pointer", overflowWrap:"anywhere" }}>{student.name}</button>
           <p style={{ margin:"2px 0 0", fontSize:12, color:"#7e22ce" }}>Tamamlanan dönem · {info.donem} · {startYear === endYear ? startYear : startYear+"–"+endYear} · {info.packageSize} ders</p>
-          <p style={{ margin:"2px 0 0", fontSize:12, color:log?.sentAt?"#059669":log?"#7e22ce":"#c2410c", fontWeight:700 }}>{log ? "Dönem puanı: "+fmtNumber(log.evaluation.periodScore)+"/100 · "+(log.sentAt ? "Özet gönderildi · "+fmtMed(log.sentAt) : log.periodCorrection?.kind==='period_piece_correction_v253' ? "Düzeltildi · Yeniden gönderim bekliyor" : "Özet gönderilmedi") : "Dönem değerlendirilmedi"}</p>
+          <p style={{ margin:"2px 0 0", fontSize:12, color:log?.sentAt?"#059669":log?"#7e22ce":"#c2410c", fontWeight:700 }}>{log ? "Dönem puanı: "+fmtNumber(log.evaluation.periodScore)+"/100 · "+(log.sentAt ? "Özet gönderildi · "+fmtMed(log.sentAt) : (log.periodCorrection?.kind==='period_piece_correction_v253' || log.periodGoalCorrection) ? "Düzeltildi · Yeniden gönderim bekliyor" : "Özet gönderilmedi") : "Dönem değerlendirilmedi"}</p>
         </div>
         <div style={{display:"flex",flexWrap:"wrap",gap:7}}>
         <button type="button" disabled={busy} onClick={()=>log ? onSummary(student.id,key) : onEvaluate(student.id,key)} style={{ background:log?"#25D366":"#a855f7", color:"#fff", border:"none", borderRadius:8, padding:"6px 10px", fontSize:12, fontWeight:700, fontFamily:"inherit", cursor:busy?"wait":"pointer", opacity:busy ? .7 : 1 }}>{log ? log.sentAt ? "Dönem Özetini Aç" : "Dönem Özetini Gönder" : "Dönemi Değerlendir"}</button>
@@ -13526,6 +13912,25 @@ export default function App() {
     }
   };
 
+  const actionPeriodStudent = actionModal && actionModal.kind !== "telafi"
+    ? students.find(student => student.id === actionModal.student.id) : null;
+  const actionPeriodLesson = actionModal?.lessonId
+    ? actionPeriodStudent?.schedule?.find(lesson => lesson.id === actionModal.lessonId)
+    : actionPeriodStudent?.schedule?.find(lesson => lesson.status === "upcoming");
+  const actionPeriodInfo = periodGoalInfoForAttendance(actionPeriodStudent, actionPeriodLesson);
+  const detailPeriodStudent = detailSt ? students.find(student => student.id === detailSt.id) : null;
+  const detailPeriodInfo = periodGoalActiveInfo(detailPeriodStudent);
+  const goalClosingModal = periodEvaluationModal?.goalMode ? periodEvaluationModal : null;
+  const goalClosingStudent = goalClosingModal?.goalMode === "correct" ? goalClosingModal.student
+    : students.find(student => student.id === goalClosingModal?.student.id) || goalClosingModal?.student;
+  const goalClosingResolved = goalClosingModal?.goalMode === "close"
+    && isPeriodGoalEvaluation(periodEvaluationInfo(goalClosingStudent,goalClosingModal.info)?.evaluation);
+  const updatePeriodGoalStudent = row => setStudents(previous => previous.map(student =>
+    student.id === row.id && student.branch_id === row.branch_id && (student.record_version || 0) <= row.record_version ? row : student));
+  const actionGoalContext = usePeriodGoalContext(actionPeriodStudent, actionPeriodInfo, periodCorrectionScopeRef, runBranchScopedWrite, updatePeriodGoalStudent);
+  const detailGoalContext = usePeriodGoalContext(detailPeriodStudent, detailPeriodInfo, periodCorrectionScopeRef, runBranchScopedWrite, updatePeriodGoalStudent);
+  const closingGoalContext = usePeriodGoalContext(goalClosingStudent, goalClosingModal?.info, periodCorrectionScopeRef, runBranchScopedWrite, updatePeriodGoalStudent);
+
   const openMesaj = (student, initialKey = "") => {
     setMesajInitialKey(initialKey);
     setMesajSt(student);
@@ -18965,6 +19370,13 @@ export default function App() {
       const result=await timedSingleLessonRequest(()=>supabase.from('students').select('*').eq('id',sid).eq('branch_id',scope.branchId).single());
       if(!active()) return;
       const student=result.data,info=completedPeriodInfoByKey(student,key);
+      const goalLogs=periodGoalLogsForInfo(student,info);
+      if(!result.error && student?.id===sid && student.branch_id===scope.branchId && Number.isInteger(student.record_version)
+        && student.record_version>=0 && info && goalLogs.length===1) {
+        updatePeriodGoalStudent(student);
+        setPeriodEvaluationModal({student,info,log:goalLogs[0],goalMode:"correct",scopeKey:pieceUpdateScopeKey(scope)});
+        return;
+      }
       const matches=(student?.package_summary_logs || []).filter(log=>log.packageKey===key);
       if(result.error || student?.id!==sid || student.branch_id!==scope.branchId || !Number.isInteger(student.record_version) || student.record_version<0
         || !info || matches.length!==1 || !validPeriodCorrectionLog(matches[0],key)) {
@@ -19031,8 +19443,13 @@ export default function App() {
     const info = periodKey ? completedPeriodInfoByKey(student, periodKey) : lastCompletedPackageInfo(student);
     if (!info || !packageSummaryKey(info)) { pop("Dönem kaydı oluşturulamadı", 5000); return; }
     const stats = packageEvaluationStats(student, info);
-    if (!periodEvaluationInfo(student, info) && !stats?.newEvaluationEligible) { pop("Bu dönem v73 öncesi dersleri içerdiği için yeni değerlendirmeye alınmıyor", 6000); return; }
-    setPeriodEvaluationModal({ student, info });
+    const log = periodEvaluationInfo(student, info);
+    if (isPeriodGoalEvaluation(log?.evaluation)) { handlePaketOzetiAc(sid, periodKey); return; }
+    if (log) { setPeriodEvaluationModal({student,info}); return; }
+    if (!stats?.newEvaluationEligible) { pop("Bu dönem v73 öncesi dersleri içerdiği için yeni değerlendirmeye alınmıyor", 6000); return; }
+    if (!info.complete || !periodGoalLessonKey(info)) { pop("Dönemin normal dersleri doğrulanamadı", 6000); return; }
+    const scope = periodCorrectionScopeRef.current;
+    if (scope.ready) setPeriodEvaluationModal({student,info,goalMode:"close",scopeKey:pieceUpdateScopeKey(scope)});
   };
 
   const handleDonemDegerlendirmeKaydet = async (sid, info, evaluation) => {
@@ -19041,6 +19458,7 @@ export default function App() {
     const key = packageSummaryKey(info);
     if (!student || !key) { pop("Dönem kaydı bulunamadı", 5000); return; }
     const existing = (student.package_summary_logs || []).find(log => log.packageKey === key);
+    if (!existing?.evaluation || isPeriodGoalEvaluation(existing.evaluation)) return;
     const logs = (student.package_summary_logs || []).filter(log => log.packageKey !== key);
     const updatedStudent = {
       ...student,
@@ -19067,6 +19485,16 @@ export default function App() {
     } finally {
       setSummaryOpeningId(null);
     }
+  };
+
+  const savePeriodGoalEvaluation = async payload => {
+    if (!goalClosingModal || !closingGoalContext) return {ok:false,error:"Dönem kaydı bulunamadı."};
+    const result = await closingGoalContext.save(goalClosingModal.goalMode, payload, goalClosingModal.log);
+    if (result.ok) {
+      setPeriodEvaluationModal(current => current === goalClosingModal ? null : current);
+      pop(goalClosingModal.goalMode === "correct" ? "Dönem hedefleri düzeltildi. Güncel özet yeniden gönderilmeyi bekliyor." : "Dönem değerlendirmesi kaydedildi.");
+    }
+    return result;
   };
 
   const handlePieceHistoryUpdate = async (request,mode="write") => {
@@ -19144,7 +19572,10 @@ export default function App() {
       const student=result.data;
       if(result.error || student?.id!==sid || student.branch_id!==scope.branchId || !Number.isInteger(student.record_version)
         || !Array.isArray(student.package_summary_logs))return fail('Güncel dönem kaydı okunamadı. Mesaj açılmadı; bağlantıyı kontrol edip yeniden deneyin.');
-      const info=completedPeriodInfoByKey(student,key),matches=student.package_summary_logs.filter(log=>log.packageKey===key),log=matches[0];
+      const usesGoals=isPeriodGoalEvaluation(prompt.log?.evaluation);
+      const info=usesGoals ? completedPeriodInfos(student).find(item=>periodGoalLessonKey(item)===periodGoalLessonKey(prompt.info)) : completedPeriodInfoByKey(student,key);
+      const matches=usesGoals ? periodGoalLogsForInfo(student,info) : student.package_summary_logs.filter(log=>log.packageKey===key);
+      const log=matches[0];
       const same=(a,b)=>JSON.stringify(canonicalJson(a))===JSON.stringify(canonicalJson(b));
       const local=periodSummaryStateRef.current?.students.find(s=>s.id===sid && s.branch_id===scope.branchId);
       if(!info || matches.length!==1 || !log?.evaluation || !same(log,prompt.log)
@@ -19163,8 +19594,13 @@ export default function App() {
   const handlePaketOzetiGonderildi = async (sid, info, expectedLog=null) => {
     const student = students.find(s => s.id === sid);
     const key = packageSummaryKey(info);
-    const existing = (student?.package_summary_logs || []).find(log => log.packageKey === key);
+    const usesGoals = isPeriodGoalEvaluation(expectedLog?.evaluation);
+    const goalLogs = periodGoalLogsForInfo(student,info);
+    const existing = usesGoals ? (goalLogs.length === 1 ? goalLogs[0] : null) : (student?.package_summary_logs || []).find(log => log.packageKey === key);
     if (!student || !existing?.evaluation) return;
+    if (usesGoals && JSON.stringify(canonicalJson(existing))!==JSON.stringify(canonicalJson(expectedLog))) {
+      pop("Dönem değerlendirmesi değişti. Güncel özeti yeniden açın; gönderim işareti kaydedilmedi.",8000);return;
+    }
     if ((existing.periodCorrection?.kind==='period_piece_correction_v253' || expectedLog?.periodCorrection?.kind==='period_piece_correction_v253') && (!expectedLog
       || JSON.stringify(canonicalJson(existing.evaluation))!==JSON.stringify(canonicalJson(expectedLog.evaluation))
       || JSON.stringify(canonicalJson(existing.periodCorrection || null))!==JSON.stringify(canonicalJson(expectedLog.periodCorrection || null)))) {
@@ -19172,7 +19608,7 @@ export default function App() {
     }
     const updatedStudent = {
       ...student,
-      package_summary_logs:(student.package_summary_logs || []).map(log => log.packageKey === key ? { ...log, sentAt:new Date().toISOString() } : log),
+      package_summary_logs:(student.package_summary_logs || []).map(log => (usesGoals ? log === existing : log.packageKey === key) ? { ...log, sentAt:new Date().toISOString() } : log),
     };
     await saveStudent(updatedStudent);
     setPeriodSummaryPrompt(null);
@@ -20906,9 +21342,9 @@ export default function App() {
         if (!student || records.length !== 1) return <Sheet title="Telafi Dersi" onClose={()=>setActionModal(null)}><p>Telafi kaydı güncellendi. Lütfen pencereyi kapatıp dersi yeniden açın.</p></Sheet>;
         return <TelafiSheet key={student.id+"|"+records[0].id} student={student} record={records[0]} onClose={()=>setActionModal(null)} onSave={(id,payload)=>handleTelafiDone(student.id,id,payload)} onPlanMessage={record=>{ setActionModal(null); setTelafiPlanMessagePrompt({student,record}); }} onEvaluationMessage={record=>{ setActionModal(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} />;
       })() : null}
-      {actionModal && actionModal.kind !== "telafi" ? <ActionSheet student={students.find(s=>s.id===actionModal.student.id)} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
+      {actionModal && actionModal.kind !== "telafi" ? <ActionSheet student={actionPeriodStudent} periodGoalPrompt={!!actionPeriodInfo} periodGoalContext={actionGoalContext} onPeriodGoalsSave={actionGoalContext?.save} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
       {telafiMessagePrompt ? <TelafiHakkiMesajSheet student={telafiMessagePrompt.student} record={telafiMessagePrompt.record} onClose={()=>setTelafiMessagePrompt(null)} onSent={async(result)=>{ setTelafiMessagePrompt(null); pop(result === "copied" ? "Telafi hakkı mesajı kopyalandı" : "Telafi hakkı mesajı WhatsApp'ta hazırlandı"); }} /> : null}
-      {detailSt ? <DetailSheet student={students.find(s=>s.id===detailSt.id)} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
+      {detailSt ? <DetailSheet student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
       {lessonCredits.sheet ? <StudentLessonCreditSheet
         key={[lessonCredits.sheet.scopeKey,lessonCredits.sheet.kind,lessonCredits.sheet.student.id,lessonCredits.sheet.grant?.id,lessonCredits.sheet.lesson?.id].join("|")}
         sheet={lessonCredits.sheet} teachers={teachers} model={lessonCredits.model} onClose={lessonCredits.closeSheet} onSave={lessonCredits.save} /> : null}
@@ -20927,7 +21363,15 @@ export default function App() {
       {welcomeStudentId && students.find(student=>student.id===welcomeStudentId) ? <YeniÖğrenciİletişimSheet student={students.find(student=>student.id===welcomeStudentId)} onClose={()=>setWelcomeStudentId(null)} onMessage={handleCommunicationMessage} /> : null}
       {mesajSt ? <MesajSheet student={mesajSt} initialKey={mesajInitialKey} onClose={()=>{ setMesajSt(null); setMesajInitialKey(""); }} /> : null}
       {periodCorrectionModal && periodCorrectionScope.ready && periodCorrectionModal.scopeKey===pieceUpdateScopeKey(periodCorrectionScope) ? <PeriodCorrectionSheet key={periodCorrectionModal.scopeKey+periodCorrectionModal.student.id+periodCorrectionModal.key} context={periodCorrectionModal} onOperation={handlePeriodCorrection} onHistory={page=>readPeriodCorrectionHistory(periodCorrectionModal,page)} onClose={()=>setPeriodCorrectionModal(null)} />:null}
-      {periodEvaluationModal ? <DonemDegerlendirmeSheet student={students.find(student=>student.id===periodEvaluationModal.student.id) || periodEvaluationModal.student} info={periodEvaluationModal.info} onClose={()=>setPeriodEvaluationModal(null)} onSave={evaluation=>handleDonemDegerlendirmeKaydet(periodEvaluationModal.student.id, periodEvaluationModal.info, evaluation)} /> : null}
+      {goalClosingModal && periodCorrectionScope.ready && goalClosingModal.scopeKey===pieceUpdateScopeKey(periodCorrectionScope) ? (
+        goalClosingResolved ? <Sheet title="Dönem Değerlendirmesi" subtitle={goalClosingStudent.name} onClose={()=>setPeriodEvaluationModal(null)}>
+          <p role="status">Dönem değerlendirmesi kayıtlı. Özeti dönem değerlendirmeleri listesinden açabilirsiniz.</p>
+          <Btn bg="#111" outline onClick={()=>setPeriodEvaluationModal(null)}>Kapat</Btn>
+        </Sheet> : <PeriodGoalEvaluationSheet key={closingGoalContext?.key} student={goalClosingStudent} info={goalClosingModal.info}
+          goalContext={closingGoalContext} correction={goalClosingModal.goalMode==="correct"} sourceEvaluation={goalClosingModal.log?.evaluation}
+          onClose={()=>setPeriodEvaluationModal(null)} onSave={savePeriodGoalEvaluation} />
+      ) : null}
+      {periodEvaluationModal && !goalClosingModal ? <DonemDegerlendirmeSheet student={students.find(student=>student.id===periodEvaluationModal.student.id) || periodEvaluationModal.student} info={periodEvaluationModal.info} onClose={()=>setPeriodEvaluationModal(null)} onSave={evaluation=>handleDonemDegerlendirmeKaydet(periodEvaluationModal.student.id, periodEvaluationModal.info, evaluation)} /> : null}
       {periodSummaryPrompt && periodCorrectionScope.ready && periodSummaryPrompt.scopeKey===pieceUpdateScopeKey(periodCorrectionScope) ? <PeriodSummaryPreviewSheet key={periodSummaryPrompt.scopeKey+periodSummaryPrompt.student.id+packageSummaryKey(periodSummaryPrompt.info)} prompt={periodSummaryPrompt} onVerify={()=>verifyPeriodSummaryPreview(periodSummaryPrompt)} onClose={()=>setPeriodSummaryPrompt(null)} onSent={()=>handlePaketOzetiGonderildi(periodSummaryPrompt.student.id, periodSummaryPrompt.info, periodSummaryPrompt.log)} /> : null}
       {odemeSt ? <ÖdemeSheet student={odemeSt} onClose={()=>setÖdemeSt(null)} onÖdemeAl={handleRecharge} onMesajGonder={(st)=>setMesajSt(st)} /> : null}
 
