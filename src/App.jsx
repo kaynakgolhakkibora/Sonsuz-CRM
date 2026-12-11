@@ -5944,6 +5944,21 @@ function pieceHistorySourceSnapshot(log) {
     label:(manual?piece?.label:piece?.pieceLabel)??null,score:(manual?piece?.score:piece?.pieceScore)??null};
 }
 
+function validPieceVisibilitySource(source) {
+  if (typeof source?.sourceKey !== "string" || !source.sourceKey.trim() || source.sourceKey.length > 500) return false;
+  if (source.sourceKind === "manual") return source.sourceStamp === "";
+  const stamp = source.sourceStamp;
+  if (source.sourceKind !== "period" || typeof stamp !== "string"
+    || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:[.]\d{1,9})?(?:Z|[+-](?:0\d|1[0-4]):[0-5]\d)$/.test(stamp)
+    || stamp.startsWith("0000") || !Number.isFinite(Date.parse(stamp))) return false;
+  const day=stamp.slice(0,10), civilDate=new Date(day);
+  return Number.isFinite(civilDate.getTime()) && civilDate.toISOString().slice(0,10)===day;
+}
+
+function pieceVisibilityKey(source) {
+  return source ? JSON.stringify([source.sourceKind,source.sourceKey,source.sourceStamp]) : "";
+}
+
 function pieceHistorySources(student) {
   const logs=student.package_summary_logs || [];
   const entries=logs.map(log=>{
@@ -5952,8 +5967,13 @@ function pieceHistorySources(student) {
     const sourceKind=log.type==='manual_piece'?'manual':'period';
     const sourceKey=sourceKind==='manual'?log.id:log.packageKey;
     const matches=logs.filter(item=>(sourceKind==='manual'?item?.type==='manual_piece'&&item.id===sourceKey:item?.type!=='manual_piece'&&item?.packageKey===sourceKey));
+    const editable=typeof sourceKey==='string'&&!!sourceKey.trim()&&sourceKey.length<=500&&matches.length===1;
+    const source={sourceKind,sourceKey,sourceStamp:sourceKind==='manual' ? "" : log.evaluatedAt};
+    const sourceName=sourceKind==='manual' ? log.piece?.name : log.evaluation?.pieceName;
+    const canChangeVisibility=editable && typeof sourceName==='string'
+      && (sourceKind==='manual' || String(log.evaluation?.modelVersion)!=="336") && validPieceVisibilitySource(source);
     return {...display,sourceKind,sourceKey,sourceSnapshot:pieceHistorySourceSnapshot(log),originalName:display.name,originalResult:display.result,sourceResult:sourceKind==='manual'?log.piece?.result:log.evaluation?.pieceResult,
-      editable:typeof sourceKey==='string'&&!!sourceKey.trim()&&sourceKey.length<=500&&matches.length===1};
+      editable,visibilitySource:canChangeVisibility ? source : null};
   }).filter(Boolean);
   return entries.sort((a,b)=>b.date-a.date);
 }
@@ -6013,6 +6033,143 @@ async function readPieceHistoryUpdates(studentId,branchId) {
   throw new Error('Parça güncelleme geçmişi bu ekranın yükleme sınırını aşıyor; düzenleme kapalı.');
 }
 
+function validPieceVisibilityOperationId(value) {
+  return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+}
+
+function validPieceVisibilityState(value, studentId, branchId) {
+  return value?.studentId === studentId && value.branchId === branchId && validPieceVisibilitySource(value)
+    && typeof value.hidden === "boolean" && Number.isInteger(value.revision) && value.revision > 0
+    && validPieceVisibilityOperationId(value.operationId);
+}
+
+function usePieceVisibility(student, scopeRef, available, runWrite) {
+  const scope = scopeRef.current;
+  const studentId = student?.id, branchId = student?.branch_id;
+  const key = scope?.ready && scope.actorUserId && studentId && branchId && branchId === scope.branchId
+    ? JSON.stringify([pieceUpdateScopeKey(scope),studentId]) : "";
+  const storageKey = "sonsuz_crm_piece_visibility_v337_"+JSON.stringify([scope?.actorUserId,branchId,studentId]);
+  const [view,setView] = useState(null);
+  const [operation,setOperation] = useState(null);
+  const [attempt,setAttempt] = useState(0);
+  const [busy,setBusy] = useState(false);
+  const writing = useRef(false), active = useRef(null);
+  active.current = {key,available};
+  const latestScope = () => !!key && active.current.key === key;
+  const snapshot = key && view?.key === key ? view : null;
+  const pending = key && operation?.key === key ? operation.request : null;
+  const message = key && operation?.key === key ? operation.message : "";
+  const reload = () => setAttempt(value => value+1);
+
+  useEffect(() => {
+    if (!key) return;
+    try {
+      const raw=sessionStorage.getItem(storageKey);
+      const request=raw ? JSON.parse(raw) : null;
+      if (raw && (request?.studentId !== studentId || request.branchId !== branchId || !validPieceVisibilitySource(request)
+        || !validPieceVisibilityOperationId(request.operationId) || typeof request.hidden !== "boolean"
+        || !Number.isInteger(request.expectedRecordVersion) || request.expectedRecordVersion < 0
+        || !Number.isInteger(request.expectedRevision) || request.expectedRevision < 0)) throw new Error();
+      setOperation({key,request,message:""});
+    } catch {
+      setOperation({key,request:{invalid:true},message:"Bekleyen parça işleminin kaydı okunamadı."});
+    }
+  }, [key,storageKey]);
+
+  useEffect(() => {
+    if (!key) {
+      setView(null);
+      return;
+    }
+    if (!available) return;
+    let cancelled = false;
+    setView(previous => ({key,states:previous?.key===key ? previous.states : null,loading:true,error:""}));
+    timedSingleLessonRequest(() => supabase.rpc("read_student_piece_visibility_v337", {p_student_id:studentId,p_branch_id:branchId})).then(({data,error}) => {
+      if (cancelled || !latestScope()) return;
+      const states=new Map();
+      const valid=!error && data?.studentId===studentId && data.branchId===branchId && Array.isArray(data.states)
+        && data.states.every(row => {
+          const sourceKey=pieceVisibilityKey(row);
+          if (!validPieceVisibilityState(row,studentId,branchId) || states.has(sourceKey)) return false;
+          states.set(sourceKey,row);
+          return true;
+        });
+      setView(previous => {
+        const known=previous?.key===key ? previous.states : null;
+        if (!valid) return {key,states:known,loading:false,error:error?.code==="PGRST202"
+          ? "Parça görünürlüğü için V337 veritabanı kurulumu gerekiyor." : "Parça görünürlüğü okunamadı."};
+        // A read started before a confirmed write can return an older revision.
+        for (const [sourceKey,row] of known || []) {
+          if (row.revision > (states.get(sourceKey)?.revision || 0)) states.set(sourceKey,row);
+        }
+        return {key,states,loading:false,error:""};
+      });
+    });
+    return () => { cancelled=true; };
+  }, [key,available,attempt,student?.record_version]);
+
+  const execute = async request => {
+    if (!latestScope() || !active.current.available || writing.current || !request || request.invalid) return;
+    writing.current=true;
+    setBusy(true);
+    setOperation({key,request,message:""});
+    const settle = message => {
+      try { sessionStorage.removeItem(storageKey); }
+      catch { return setOperation({key,request,message:"Kayıt sonucu doğrulandı. İşlem bilgisi temizlenemedi; aynı işlemi yeniden deneyin."}); }
+      setOperation({key,request:null,message});
+      reload();
+    };
+    try {
+      const {data,error}=await runWrite(() => timedSingleLessonRequest(() =>
+        supabase.rpc("write_student_piece_visibility_v337",{p_request:request})));
+      if (!latestScope()) return;
+      const errorCode=String(error?.message || "");
+      if (/PIECE_VISIBILITY_/.test(errorCode) || error?.code==="PGRST202") {
+        settle(/PIECE_VISIBILITY_(?:STALE_STUDENT|INVALID_SOURCE)/.test(errorCode)
+          ? "Öğrenci veya parça kaydı değişti. CRM’i yenileyip kartı yeniden açın."
+          : "Parça veya liste durumu değişti. Güncel liste yükleniyor.");
+        return;
+      }
+      const {receipt,state} = data || {};
+      const sourceKey=pieceVisibilityKey(request);
+      if (error || !validPieceVisibilityState(receipt,studentId,branchId) || !validPieceVisibilityState(state,studentId,branchId)
+        || receipt.operationId!==request.operationId || receipt.revision!==request.expectedRevision+1
+        || receipt.hidden!==request.hidden || pieceVisibilityKey(receipt)!==sourceKey || pieceVisibilityKey(state)!==sourceKey
+        || state.revision<receipt.revision || (state.revision===receipt.revision && (state.operationId!==receipt.operationId || state.hidden!==receipt.hidden))) {
+        setOperation({key,request,message:"İşlemin sonucu doğrulanamadı. Aynı işlemi yeniden deneyin."});
+        return;
+      }
+      setView(previous => {
+        if (previous?.key!==key || !previous.states || (previous.states.get(sourceKey)?.revision || 0)>state.revision) return previous;
+        return {...previous,states:new Map(previous.states).set(sourceKey,state)};
+      });
+      settle(state.revision > receipt.revision ? "İşlem doğrulandı. Listenin güncel durumu gösteriliyor."
+        : state.hidden ? "Parça listeden çıkarıldı." : "Parça listeye geri alındı.");
+    } catch {
+      if (latestScope()) setOperation({key,request,message:"İşlemin sonucu doğrulanamadı. Aynı işlemi yeniden deneyin."});
+    } finally {
+      writing.current=false;
+      setBusy(false);
+    }
+  };
+
+  const error = !key || !available ? "Parça görünürlüğü için öğrenci kaydı ve bağlantı doğrulanmalı." : snapshot?.error || "";
+  const onSet = (entry,hidden) => {
+    const source=entry.visibilitySource;
+    if (!latestScope() || !active.current.available || error || !snapshot?.states || snapshot.loading || pending || writing.current
+      || !validPieceVisibilitySource(source) || typeof hidden!=="boolean") return;
+    const current=snapshot.states.get(pieceVisibilityKey(source));
+    if ((current?.hidden || false)===hidden) return;
+    const request={studentId,branchId,...source,hidden,operationId:uid(),
+      expectedRecordVersion:student.record_version ?? 0,expectedRevision:current?.revision || 0};
+    try { sessionStorage.setItem(storageKey,JSON.stringify(request)); }
+    catch { setOperation({key,request:null,message:"İşlem tarayıcıda hazırlanamadı."}); return; }
+    void execute(request);
+  };
+  return {loading:!error && (!snapshot || snapshot.loading),ready:!!snapshot?.states,states:snapshot?.states,error,retry:reload,
+    pending,busy,message,onSet,onRetryOperation:()=>execute(pending)};
+}
+
 function PieceEditSheet({student,entry,pending,onClose,onSubmit,onResolve,busy,error}) {
   const [name,setName]=useState(entry.name),[result,setResult]=useState(entry.currentResult||''),[localError,setLocalError]=useState('');
   const submit=()=>{
@@ -6030,11 +6187,12 @@ function PieceEditSheet({student,entry,pending,onClose,onSubmit,onResolve,busy,e
   </Sheet>,document.body);
 }
 
-function PieceHistoryPanel({student,scope,onAdd,onEdit}) {
+function PieceHistoryPanel({student,scope,onAdd,onEdit,visibility}) {
   const scopeKey=pieceUpdateScopeKey(scope),[rows,setRows]=useState([]),[ready,setReady]=useState(false),[loading,setLoading]=useState(false),[error,setError]=useState(''),[reload,setReload]=useState(0);
   const [editing,setEditing]=useState(null),[pending,setPending]=useState(()=>readPendingPieceUpdate(scope,student.id)),[busy,setBusy]=useState(false),[editError,setEditError]=useState('');
   const [historyOpen,setHistoryOpen]=useState(false);
   const alive=useRef(false),busyRef=useRef(false);
+  const historyToggleRef=useRef(null),visibilityFocusRef=useRef(null);
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
   useEffect(()=>{
     let active=true;setReady(false);setLoading(true);setError('');
@@ -6043,6 +6201,19 @@ function PieceHistoryPanel({student,scope,onAdd,onEdit}) {
     return()=>{active=false;};
   },[scopeKey,scope?.ready,student.id,student.branch_id,student.record_version,reload]);
   const entries=pieceHistorySources(student).map(entry=>pieceHistoryCurrent(entry,rows));
+  const visibilityReady=!visibility||visibility.ready;
+  const isHidden=entry=>entry.visibilitySource&&visibility?.states?.get(pieceVisibilityKey(entry.visibilitySource))?.hidden===true;
+  const visibleEntries=entries.filter(entry=>!isHidden(entry));
+  const hiddenEntries=entries.filter(isHidden);
+  useEffect(()=>{
+    const focus=visibilityFocusRef.current;
+    if(!focus||visibility?.busy||visibility?.loading)return;
+    const state=visibility?.states?.get(focus.key);
+    if(state?.hidden===focus.hidden){
+      if(!focus.button.isConnected&&document.activeElement===document.body)historyToggleRef.current?.focus();
+      visibilityFocusRef.current=null;
+    }else if(!visibility?.pending)visibilityFocusRef.current=null;
+  },[visibility?.busy,visibility?.loading,visibility?.pending,visibility?.states]);
   const finish=async(request,mode)=>{
     if(busyRef.current)return;busyRef.current=true;setBusy(true);setEditError('');
     try {
@@ -6064,19 +6235,55 @@ function PieceHistoryPanel({student,scope,onAdd,onEdit}) {
     if(!validPieceUpdateRequest(request)||!storePendingPieceUpdate(scope,student.id,request)){setEditError('İşlem güvenliği tarayıcıda hazırlanamadı; kayıt gönderilmedi.');return;}
     setPending(request);void finish(request,'write');
   };
+  const showEntry=(entry,index,count,hidden)=>{
+    const visibilityAvailable=visibility&&entry.visibilitySource;
+    const visibilityDisabled=!visibilityReady||visibility?.loading||!!visibility?.error||visibility?.busy||!!visibility?.pending;
+    const rowKey=entry.visibilitySource?pieceVisibilityKey(entry.visibilitySource):entry.sourceKind+'|'+entry.sourceKey+'|'+index;
+    const actionStyle={border:'none',borderRadius:7,padding:'5px 8px',fontFamily:'inherit',cursor:'pointer'};
+    return <div key={rowKey} data-piece-history-entry={hidden?'hidden':'visible'} style={{borderBottom:index<count-1?'1px solid #f0f0f0':'none',padding:'8px 0'}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',gap:8}}>
+        <div style={{minWidth:0,overflowWrap:'anywhere'}}>
+          <p style={{margin:0,fontSize:13,fontWeight:800,color:'#111'}}>{entry.name}</p>
+          {entry.period?<p style={{margin:'2px 0 0',fontSize:11,color:'#94a3b8'}}>{entry.period}</p>:null}
+          {entry.latest&&!entry.sourceChanged?<p style={{margin:'2px 0 0',fontSize:11,color:'#64748b'}}>Güncellendi: {fmtDate(entry.latest.recorded_at)}</p>:null}
+        </div>
+        <div style={{textAlign:'right',minWidth:105,maxWidth:'66%'}}>
+          <p style={{margin:0,fontSize:12,fontWeight:700,color:entry.score===100?'#047857':entry.score===50?'#b45309':'#64748b'}}>{entry.result}</p>
+          <div style={{display:'flex',justifyContent:'flex-end',flexWrap:'wrap',gap:5,marginTop:5}}>
+            {!hidden?<button type="button" aria-label={entry.name+' parçasını düzenle'} disabled={!ready||!entry.editable||busy||!!pending} onClick={()=>{setEditing({...entry,openedRecordVersion:student.record_version??0});setEditError('');}} style={{...actionStyle,color:'#6d28d9',background:'#ede9fe'}}>Düzenle</button>:null}
+            {visibilityAvailable?<button type="button" aria-label={entry.name+(hidden?' parçasını geri al':' parçasını listeden çıkar')} disabled={visibilityDisabled} onClick={event=>{
+              visibilityFocusRef.current={button:event.currentTarget,key:rowKey,hidden:!hidden};
+              void visibility.onSet(entry,!hidden);
+            }} style={{...actionStyle,color:hidden?'#166534':'#475569',background:hidden?'#dcfce7':'#e2e8f0'}}>{hidden?'Geri al':'Listeden çıkar'}</button>:null}
+          </div>
+        </div>
+      </div>
+      {!entry.editable?<p style={{fontSize:11,color:'#92400e'}}>Eski kaydın kaynağı güvenli biçimde eşleştirilemiyor.</p>:null}
+      {entry.editable&&visibility&&!entry.visibilitySource?<p style={{fontSize:11,color:'#92400e'}}>Bu eski kaydın görünürlük kaynağı doğrulanamadı.</p>:null}
+      {entry.sourceChanged?<p style={{fontSize:11,color:'#92400e'}}>Kaynak değerlendirme değişti; önceki güncelleme yeni kayda uygulanmadı.</p>:null}
+      {entry.history.length?<details style={{fontSize:11,color:'#64748b',marginTop:6}}><summary>Durum geçmişi ({entry.history.length+1})</summary><p>{entry.sourceKind==='period'?'Dönemdeki sonuç':'İlk kayıt'}: {entry.originalName} · {entry.originalResult}</p>{[...entry.history].reverse().map(row=><p key={row.operation_id}>{fmtDate(row.recorded_at)} · {row.piece_name} · {displayPieceResult(row.piece_result)}</p>)}</details>:null}
+    </div>;
+  };
   return <div style={{background:'#fafafa',border:'1px solid #e5e7eb',borderRadius:10,padding:'10px 14px',marginBottom:14}}>
-    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:10,marginBottom:entries.length?6:0}}><button type="button" aria-expanded={historyOpen} onClick={()=>setHistoryOpen(value=>!value)} style={{flex:1,minWidth:0,display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,background:'transparent',border:'none',padding:0,textAlign:'left',fontFamily:'inherit',fontSize:11,fontWeight:700,color:'#888',letterSpacing:1,cursor:'pointer'}}><span>PARÇA GEÇMİŞİ</span><span aria-hidden="true">{historyOpen?'▲':'▼'}</span></button><button onClick={onAdd} style={{border:'none',borderRadius:9,background:'#ede9fe',color:'#6d28d9',padding:'7px 10px',fontSize:11,fontWeight:800,cursor:'pointer',fontFamily:'inherit',flexShrink:0}}>+ Parça Ekle</button></div>
+    <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',gap:10,marginBottom:entries.length?6:0}}><button type="button" ref={historyToggleRef} aria-expanded={historyOpen} onClick={()=>setHistoryOpen(value=>!value)} style={{flex:1,minWidth:0,display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,background:'transparent',border:'none',padding:0,textAlign:'left',fontFamily:'inherit',fontSize:11,fontWeight:700,color:'#888',letterSpacing:1,cursor:'pointer'}}><span>PARÇA GEÇMİŞİ</span><span aria-hidden="true">{historyOpen?'▲':'▼'}</span></button><button onClick={onAdd} style={{border:'none',borderRadius:9,background:'#ede9fe',color:'#6d28d9',padding:'7px 10px',fontSize:11,fontWeight:800,cursor:'pointer',fontFamily:'inherit',flexShrink:0}}>+ Parça Ekle</button></div>
     {loading?<p style={{fontSize:11,color:'#64748b'}}>Güncel parça durumları yükleniyor...</p>:null}
     {error?<p role="alert" style={{fontSize:12,color:'#b91c1c'}}>{error} <button onClick={()=>setReload(v=>v+1)}>Yeniden Yükle</button></p>:null}
     {pending&&!editing?<div style={{background:'#fffbeb',borderRadius:8,padding:9,fontSize:12}}><p>Bekleyen parça güncellemesi var.{pending.invalid?' İşlem bilgisi okunamadı; düzenleme kapalı.':''}</p>{!pending.invalid?<><button disabled={busy} onClick={()=>finish(pending,'check')}>Sonucu Kontrol Et</button> <button disabled={busy} onClick={()=>finish(pending,'retry')}>Aynı İşlemi Yeniden Gönder</button></>:null}{editError?<p role="alert">{editError}</p>:null}</div>:null}
     <div hidden={!historyOpen}>
-    {entries.map((entry,index)=><div key={entry.sourceKind+'|'+entry.sourceKey+'|'+index} style={{borderBottom:index<entries.length-1?'1px solid #f0f0f0':'none',padding:'8px 0'}}>
-      <div style={{display:'flex',justifyContent:'space-between',alignItems:'flex-start',gap:8}}><div style={{minWidth:0,overflowWrap:'anywhere'}}><p style={{margin:0,fontSize:13,fontWeight:800,color:'#111'}}>{entry.name}</p>{entry.period?<p style={{margin:'2px 0 0',fontSize:11,color:'#94a3b8'}}>{entry.period}</p>:null}{entry.latest&&!entry.sourceChanged?<p style={{margin:'2px 0 0',fontSize:11,color:'#64748b'}}>Güncellendi: {fmtDate(entry.latest.recorded_at)}</p>:null}</div><div style={{textAlign:'right',flexShrink:0}}><p style={{margin:0,fontSize:12,fontWeight:700,color:entry.score===100?'#047857':entry.score===50?'#b45309':'#64748b'}}>{entry.result}</p><button aria-label={entry.name+' parçasını düzenle'} disabled={!ready||!entry.editable||busy||!!pending} onClick={()=>{setEditing({...entry,openedRecordVersion:student.record_version??0});setEditError('');}} style={{marginTop:5,border:'none',borderRadius:7,padding:'5px 8px',fontFamily:'inherit',color:'#6d28d9',background:'#ede9fe',cursor:'pointer'}}>Düzenle</button></div></div>
-      {!entry.editable?<p style={{fontSize:11,color:'#92400e'}}>Eski kaydın kaynağı güvenli biçimde eşleştirilemiyor.</p>:null}
-      {entry.sourceChanged?<p style={{fontSize:11,color:'#92400e'}}>Kaynak değerlendirme değişti; önceki güncelleme yeni kayda uygulanmadı.</p>:null}
-      {entry.history.length?<details style={{fontSize:11,color:'#64748b',marginTop:6}}><summary>Durum geçmişi ({entry.history.length+1})</summary><p>{entry.sourceKind==='period'?'Dönemdeki sonuç':'İlk kayıt'}: {entry.originalName} · {entry.originalResult}</p>{[...entry.history].reverse().map(row=><p key={row.operation_id}>{fmtDate(row.recorded_at)} · {row.piece_name} · {displayPieceResult(row.piece_result)}</p>)}</details>:null}
-    </div>)}
-    {!entries.length?<p style={{margin:'9px 0 2px',fontSize:12,color:'#94a3b8'}}>Henüz parça kaydı yok.</p>:null}
+    {visibility?.loading?<p role="status" style={{fontSize:11,color:'#64748b'}}>Parça görünürlüğü yükleniyor…</p>:null}
+    {visibility?.error?<p role="alert" style={{fontSize:12,color:'#b91c1c'}}>{visibility.error} <button type="button" disabled={visibility.loading||visibility.busy} onClick={visibility.retry}>Yeniden yükle</button></p>:null}
+    {visibility?.message?<p role="status" style={{fontSize:12,color:'#475569'}}>{visibility.message}</p>:null}
+    {visibility?.pending&&!visibility.pending.invalid?<div style={{background:'#fffbeb',borderRadius:8,padding:9,fontSize:12}}>
+      <button type="button" disabled={visibility.busy||visibility.loading} onClick={visibility.onRetryOperation}>Aynı işlemi yeniden dene</button>
+    </div>:null}
+    {visibilityReady?<>
+      {visibleEntries.map((entry,index)=>showEntry(entry,index,visibleEntries.length,false))}
+      {!visibleEntries.length?<p style={{margin:'9px 0 2px',fontSize:12,color:'#94a3b8'}}>{hiddenEntries.length?'Görünür parça kaydı yok.':'Henüz parça kaydı yok.'}</p>:null}
+      {hiddenEntries.length?<details style={{borderTop:'1px solid #e5e7eb',marginTop:8,paddingTop:8}}>
+        <summary style={{fontSize:12,fontWeight:700,color:'#475569',cursor:'pointer'}}>Listeden çıkarılanlar ({hiddenEntries.length})</summary>
+        {hiddenEntries.map((entry,index)=>showEntry(entry,index,hiddenEntries.length,true))}
+      </details>:null}
+    </>:null}
     </div>
     {editing?<PieceEditSheet student={student} entry={editing} pending={pending} busy={busy} error={editError} onClose={()=>{if(!busy&&!pending)setEditing(null);}} onSubmit={submit} onResolve={mode=>{if(pending&&!pending.invalid)void finish(pending,mode);}}/>:null}
   </div>;
@@ -6549,7 +6756,7 @@ function PeriodGoalsPanel({ context, onSave }) {
   </details>;
 }
 
-function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
+function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, pieceVisibility, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
   const [tab, setTab] = useState(initialTab);
   const [telafiSel, setTelafiSel] = useState(null);
   const [shiftSel, setShiftSel] = useState(null);
@@ -6675,7 +6882,7 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
           </div>
         ) : null}
         <ProgressChart student={student} />
-        <PieceHistoryPanel key={student.id+"|"+pieceEditScope?.actorUserId+"|"+pieceEditScope?.branchId+"|"+pieceEditScope?.generation} student={student} scope={pieceEditScope} onAdd={()=>setShowPieceAdd(true)} onEdit={onPieceEdit} />
+        <PieceHistoryPanel key={student.id+"|"+pieceEditScope?.actorUserId+"|"+pieceEditScope?.branchId+"|"+pieceEditScope?.generation} student={student} scope={pieceEditScope} onAdd={()=>setShowPieceAdd(true)} onEdit={onPieceEdit} visibility={pieceVisibility} />
         <LessonGoalsPanel key={student.id} student={student} />
         {periodGoalContext ? <PeriodGoalsPanel key={periodGoalContext.key || student.id+"|"+packageSummaryKey(periodGoalContext.info)} context={periodGoalContext} onSave={onPeriodGoalsSave} /> : null}
         {student.odemeler && student.odemeler.length > 0 ? (
@@ -13920,6 +14127,8 @@ export default function App() {
   const actionPeriodInfo = periodGoalInfoForAttendance(actionPeriodStudent, actionPeriodLesson);
   const detailPeriodStudent = detailSt ? students.find(student => student.id === detailSt.id) : null;
   const detailPeriodInfo = periodGoalActiveInfo(detailPeriodStudent);
+  const pieceVisibility=usePieceVisibility(detailPeriodStudent,pieceEditScopeRef,
+    browserOnline && !connectionRevalidationRequired && !accessContextLoading && !loading,runBranchScopedWrite);
   const goalClosingModal = periodEvaluationModal?.goalMode ? periodEvaluationModal : null;
   const goalClosingStudent = goalClosingModal?.goalMode === "correct" ? goalClosingModal.student
     : students.find(student => student.id === goalClosingModal?.student.id) || goalClosingModal?.student;
@@ -21344,7 +21553,7 @@ export default function App() {
       })() : null}
       {actionModal && actionModal.kind !== "telafi" ? <ActionSheet student={actionPeriodStudent} periodGoalPrompt={!!actionPeriodInfo} periodGoalContext={actionGoalContext} onPeriodGoalsSave={actionGoalContext?.save} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
       {telafiMessagePrompt ? <TelafiHakkiMesajSheet student={telafiMessagePrompt.student} record={telafiMessagePrompt.record} onClose={()=>setTelafiMessagePrompt(null)} onSent={async(result)=>{ setTelafiMessagePrompt(null); pop(result === "copied" ? "Telafi hakkı mesajı kopyalandı" : "Telafi hakkı mesajı WhatsApp'ta hazırlandı"); }} /> : null}
-      {detailSt ? <DetailSheet student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
+      {detailSt ? <DetailSheet student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} pieceVisibility={pieceVisibility} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
       {lessonCredits.sheet ? <StudentLessonCreditSheet
         key={[lessonCredits.sheet.scopeKey,lessonCredits.sheet.kind,lessonCredits.sheet.student.id,lessonCredits.sheet.grant?.id,lessonCredits.sheet.lesson?.id].join("|")}
         sheet={lessonCredits.sheet} teachers={teachers} model={lessonCredits.model} onClose={lessonCredits.closeSheet} onSave={lessonCredits.save} /> : null}
