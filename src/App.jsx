@@ -21384,7 +21384,7 @@ export default function App() {
         {mainTab === "ogretmenler" ? <ÖğretmenlerPaneli students={students} teachers={teachers} singleLessons={calendarSingleLessons} onStudentClick={setDetailSt} onSingleLessonClick={openCalendarSingleLesson} onExtraLessonClick={(student) => { setDetailInitialTab("ekders"); setDetailSt(student); }} calendarMoveReadScope={{ actorUserId:authSession?.user?.id, branchId:currentBranch?.id, generation:protectedDataLoadGenerationRef.current }} /> : null}
         {mainTab === "tekders" ? <SingleLessonsPanel lessons={singleLessons} loading={singleLessonsLoading} onEdit={lesson=>setSingleLessonSheet({mode:"edit",lesson})} onStatus={handleSingleLessonStatus} onPayment={handleSingleLessonPayment} onDelete={handleSingleLessonDelete} busyIds={singleLessonBusyIds} onTrialAppointment={lesson=>openTrialAppointment(lesson)} trialAppointmentOpeningId={trialAppointmentOpeningId} /> : null}
         {mainTab === "gelir" ? <FinansRaporu students={students} expenses={expenses} singleLessons={singleLessons} onExpenseAdd={handleExpenseAdd} onExpenseRemove={handleExpenseRemove} /> : null}
-        {mainTab === "ozet" ? <>{weeklyReportReady?<WeeklyReportsSection key={weeklyReportScopeKey+":"+weeklyReportReady} current={weeklyVisibleState.current} reports={weeklyVisibleState.reports} onDownload={handleWeeklyReportDownload} busyId={weeklyDownloadingId} error={weeklyVisibleState.error} loading={weeklyVisibleState.loading} onCheck={()=>loadWeeklyReports()} />:null}<AylikOzet students={students} teachers={teachers} singleLessons={singleLessons} monthlyReports={monthlyReports} onMonthlyReportDownload={handleMonthlyReportDownload} downloadingReportId={downloadingReportId} onTeacherAdd={handleTeacherAdd} onTeacherToggle={handleTeacherToggle} newRegistrationReportStates={newRegistrationReportStates} newRegistrationReportStateReady={newRegistrationReportStateReady} newRegistrationReportStateError={newRegistrationReportStateError} newRegistrationReportBusyId={newRegistrationReportBusyId} onNewRegistrationReportToggle={handleNewRegistrationReportToggle} onNewRegistrationReportRetry={()=>loadNewRegistrationReportStates()}
+        {mainTab === "ozet" ? <ThreePeriodReportsTabs key={pieceUpdateScopeKey(periodCorrectionScope)} students={operationalStudents} scopeRef={periodCorrectionScopeRef} runWrite={runBranchScopedWrite}>{weeklyReportReady?<WeeklyReportsSection key={weeklyReportScopeKey+":"+weeklyReportReady} current={weeklyVisibleState.current} reports={weeklyVisibleState.reports} onDownload={handleWeeklyReportDownload} busyId={weeklyDownloadingId} error={weeklyVisibleState.error} loading={weeklyVisibleState.loading} onCheck={()=>loadWeeklyReports()} />:null}<AylikOzet students={students} teachers={teachers} singleLessons={singleLessons} monthlyReports={monthlyReports} onMonthlyReportDownload={handleMonthlyReportDownload} downloadingReportId={downloadingReportId} onTeacherAdd={handleTeacherAdd} onTeacherToggle={handleTeacherToggle} newRegistrationReportStates={newRegistrationReportStates} newRegistrationReportStateReady={newRegistrationReportStateReady} newRegistrationReportStateError={newRegistrationReportStateError} newRegistrationReportBusyId={newRegistrationReportBusyId} onNewRegistrationReportToggle={handleNewRegistrationReportToggle} onNewRegistrationReportRetry={()=>loadNewRegistrationReportStates()}
           lifecycleReport={{ ...monthlyLifecycleReport, archiveError:monthlyLifecycleArchiveError,
             onRetry:monthlyLifecycleReport.onRetry ? retryMonthlyLifecycleReport : undefined }} />
           {sentPeriodSummaries.length ? <div style={{ ...SECTION, padding:"15px 16px" }}>
@@ -21392,7 +21392,7 @@ export default function App() {
               <SentPeriodSummariesSheet embedded rows={sentPeriodSummaries} busyStudentId={summaryOpeningId} onStudentClick={setDetailSt} onSummary={handlePaketOzetiAc} onCorrect={openPeriodCorrection} />
             </AçılırBugünBölümü>
           </div> : null}
-        </> : null}
+        </ThreePeriodReportsTabs> : null}
         {mainTab === "liste" ? (
           <div>
             <div style={{ display:"grid", gridTemplateColumns:"repeat(6,1fr)", gap:8, marginBottom:14 }}>
@@ -21606,4 +21606,658 @@ export default function App() {
     </div>
     </>
   );
+}
+
+// V338 reports decode historical technical answers using their original form order.
+// These identifiers belong to the questions, so labels and display order can evolve independently.
+const THREE_PERIOD_REPORT_LEGACY_SKILLS = {
+  Piyano:["piano-fingering","piano-clef","piano-posture","piano-touch"],
+  Davul:["drums-grip","drums-coordination","drums-tempo","drums-pedal-stroke"],
+  Gitar:["guitar-fingering","guitar-coordination","guitar-posture","guitar-sound"],
+};
+const THREE_PERIOD_REPORT_QUESTIONS = {
+  Piyano:[["instructions","Yönergeleri uygulama"],["piano-fingering","Parmak sırası"],
+    ["piano-clef","Anahtar bilgisi"],["piano-touch","Tuşe kontrolü"],["tracking","Parça takibi"]],
+  Gitar:[["instructions","Yönergeleri uygulama"],["guitar-fingering","Parmak yerleşimi"],
+    ["guitar-coordination","İki el koordinasyonu"],["guitar-sound","Ses kontrolü"],["tracking","Parça takibi"]],
+  Davul:[["instructions","Yönergeleri uygulama"],["drums-coordination","El–ayak koordinasyonu"],
+    ["drums-tempo","Tempo koruma"],["drums-pedal-stroke","Pedal ve vuruş kontrolü"],["tracking","Parça takibi"]],
+};
+
+function threePeriodReportTechnicalAnswers(lesson, instrument) {
+  const breakdown = lesson?.lessonScoreBreakdown;
+  if (breakdown?.instrument !== instrument) return {};
+  const skills = Object.hasOwn(THREE_PERIOD_REPORT_LEGACY_SKILLS,instrument)
+    ? THREE_PERIOD_REPORT_LEGACY_SKILLS[instrument] : null;
+  const answers = breakdown?.technicalAssessment;
+  if (!skills || ![200,213,334].includes(breakdown.scoringVersion)
+    || !Array.isArray(answers?.skills) || answers.skills.length !== skills.length) return {};
+  return {instructions:answers.instructions, consistency:answers.consistency, tracking:answers.tracking,
+    ...Object.fromEntries(skills.map((id,index)=>[id,answers.skills[index]]))};
+}
+
+function threePeriodReportScore(values, yes, part, no) {
+  const done = values.filter(value=>value===yes).length;
+  const partial = values.filter(value=>value===part).length;
+  const notDone = values.filter(value=>value===no).length;
+  const total = done + partial + notDone;
+  return {done,partial,notDone,total,score:total ? (done*100 + partial*50)/total : null};
+}
+
+function threePeriodReportMeasures(student, periods) {
+  const lessons = periods.flatMap(period=>period.lessons);
+  const attended = lessons.filter(lesson=>lesson.status==="completed");
+  const instrument = typeof student.instrument === "string" ? student.instrument.trim() : "";
+  const attendance = {done:attended.length,total:lessons.length,score:attended.length*100/lessons.length};
+  const homework = threePeriodReportScore(attended.map(lesson=>lesson.evaluatedHomeworkStatus),"done","partial","not_done");
+  const goals = threePeriodReportScore(attended.map(lesson=>recordedLessonGoal(lesson)?.status),"reached","partial","not_reached");
+
+  const activeRows = attended.flatMap(lesson=>{
+    const raw = lesson.activeMinutes ?? lesson.active_minutes;
+    const minutes = (typeof raw === "number" || typeof raw === "string" && raw.trim()) ? Number(raw) : NaN;
+    const planned = getLessonDuration(student,lesson);
+    return Number.isFinite(minutes) && minutes>=0 && minutes<=planned ? [{minutes,planned}] : [];
+  });
+  const minutes = activeRows.reduce((sum,row)=>sum+row.minutes,0);
+  const scheduledMinutes = activeRows.reduce((sum,row)=>sum+row.planned,0);
+  const active = {minutes,scheduledMinutes,total:activeRows.length,
+    averageMinutes:activeRows.length ? minutes/activeRows.length : null,
+    score:scheduledMinutes ? minutes*100/scheduledMinutes : null};
+
+  const answers = attended.map(lesson=>threePeriodReportTechnicalAnswers(lesson,instrument));
+  const questions = Object.hasOwn(THREE_PERIOD_REPORT_QUESTIONS,instrument) ? THREE_PERIOD_REPORT_QUESTIONS[instrument] : [];
+  const technical = questions.map(([id,label])=>({
+    id,label,...threePeriodReportScore(answers.map(answer=>answer[id]),10,5,0),
+  }));
+  const strengths = technical.filter(item=>item.score!==null && item.score>=80)
+    .sort((a,b)=>b.score-a.score).map(item=>item.label);
+  const priorities = technical.filter(item=>item.score!==null && item.score<60)
+    .sort((a,b)=>a.score-b.score).map(item=>item.label);
+  const measuredScores = [attendance,homework,goals,active].map(item=>item.score).filter(score=>score!==null);
+  return {studentId:student.id,studentName:student.name.trim(),instrument,
+    periodKeys:periods.map(period=>period.key),
+    periodLessonIds:periods.map(period=>[...period.ids]),
+    periodStart:new Date(Math.min(...periods.map(period=>period.start))).toISOString(),
+    periodEnd:new Date(Math.max(...periods.map(period=>period.end))).toISOString(),
+    attendance,homework,goals,active,technical,strengths,priorities,
+    overall:measuredScores.reduce((sum,score)=>sum+score,0)/measuredScores.length};
+}
+
+function threePeriodReportWindows(student, cutoff, archived=[], now=new Date()) {
+  const cutoffTime = calendarReadDate(cutoff).getTime(), currentTime = calendarReadDate(now).getTime();
+  if (!student?.id || typeof student.name !== "string" || !student.name.trim() || !Number.isFinite(cutoffTime) || !Number.isFinite(currentTime) || currentTime<cutoffTime) return [];
+  const scheduleById = new Map();
+  const duplicateIds = new Set();
+  for (const lesson of student.schedule || []) {
+    if (scheduleById.has(lesson.id)) duplicateIds.add(lesson.id);
+    scheduleById.set(lesson.id,lesson);
+  }
+  const consumed = new Set();
+  for (const report of archived) {
+    const owner = report.studentId ?? report.student_id ?? report.snapshot?.studentId;
+    if (owner != null && owner!==student.id) continue;
+    const groups = report.periodLessonIds ?? report.period_lesson_ids ?? report.snapshot?.periodLessonIds;
+    if (Array.isArray(groups)) for (const group of groups) {
+      if (Array.isArray(group)) for (const id of group) consumed.add(id);
+    }
+  }
+
+  // Use the education periods, including the groups of a multi-period payment bundle.
+  // An unresolved eligible period blocks newer triples until its original slots are closed.
+  const periods = [...customPackageInfos(student),...regularPackageInfos(student)]
+    .map(info=>({info,key:periodGoalLessonKey(info),start:calendarReadDate(info.start).getTime(),end:calendarReadDate(info.end).getTime()}))
+    .filter(period=>period.start>=cutoffTime)
+    .sort((a,b)=>a.start-b.start || a.end-b.end || (a.key<b.key ? -1 : a.key>b.key ? 1 : 0));
+  const windows = [];
+  let batch = [];
+  for (const {info,key,start,end} of periods) {
+    const ids = periodGoalLessonIds(info);
+    const sourceIds = info.lessonIds || [];
+    const consumedCount = sourceIds.filter(id=>consumed.has(id)).length;
+    if (consumedCount > 0) {
+      if (consumedCount === sourceIds.length) continue;
+      break;
+    }
+    const lessons = ids.map(id=>scheduleById.get(id));
+    if (!info.complete || ids.length!==info.expectedPackageSize || !Number.isFinite(end) || end>currentTime
+      || lessons.some((lesson,index)=>!lesson || duplicateIds.has(ids[index]) || !SCORE_STATUSES.includes(lesson.status))) break;
+    if (batch.some(period=>period.ids.some(id=>ids.includes(id)))) break;
+    batch.push({key,ids,start,end,lessons});
+    if (batch.length===3) {
+      windows.push(threePeriodReportMeasures(student,batch));
+      for (const period of batch) for (const id of period.ids) consumed.add(id);
+      batch = [];
+    }
+  }
+  return windows;
+}
+
+// The approved parent report is drawn at 150-dpi design coordinates, then
+// rasterized at 300 dpi for the existing local A4 PDF encoder.
+async function threePeriodReportDocument(model, advice) {
+  const width = 1241, height = 1754, scale = 2;
+  const colors = {
+    paper:"#F7FAFC", white:"#FFFFFF", blue:"#006BA8", heading:"#123B57",
+    ink:"#20394D", caption:"#476279", attention:"#86592E", border:"#D8E5EF",
+    track:"#E0ECF5", activity:"#EAF4FB", advice:"#F4EDE2",
+  };
+  const formatter = new Intl.NumberFormat("tr-TR", { maximumFractionDigits:1 });
+  const number = value => Number.isFinite(value) ? formatter.format(value) : "—";
+  const score = value => Number.isFinite(value) ? "%"+number(value) : "—";
+  const accent = value => Number.isFinite(value) && value<60 ? colors.attention : colors.blue;
+  const studentName = String(model.studentName || "").trim() || "—";
+
+  function page() {
+    const canvas = document.createElement("canvas");
+    canvas.width = width*scale;
+    canvas.height = height*scale;
+    const ctx = canvas.getContext("2d", { alpha:false });
+    if (!ctx) throw new Error("Rapor görüntüsü oluşturulamadı.");
+    ctx.scale(scale,scale);
+    ctx.fillStyle = colors.paper;
+    ctx.fillRect(0,0,width,height);
+
+    function font(size, weight=400, serif=false) {
+      ctx.font = weight+" "+size+"px "+(serif ? 'Georgia, "Times New Roman", serif' : 'Arial, sans-serif');
+    }
+    function text(value,x,y,size,fill,options={}) {
+      font(size,options.weight,options.serif);
+      ctx.fillStyle=fill;
+      ctx.textAlign=options.align || "left";
+      if (options.maxWidth) ctx.fillText(value,x,y,options.maxWidth);
+      else ctx.fillText(value,x,y);
+    }
+    function card(x,y,w,h,fill,stroke=false,radius=23) {
+      ctx.beginPath();
+      ctx.roundRect(x,y,w,h,Math.min(radius,w/2,h/2));
+      ctx.fillStyle=fill;
+      ctx.fill();
+      if (stroke) {
+        ctx.strokeStyle=colors.border;
+        ctx.lineWidth=2;
+        ctx.stroke();
+      }
+    }
+    function bar(x,y,w,value) {
+      card(x,y,w,13,colors.track,false,7);
+      const fill = w*Math.max(0,Math.min(100,Number.isFinite(value)?value:0))/100;
+      if (fill>0) card(x,y,fill,13,accent(value),false,7);
+    }
+    function lines(value,maxWidth,size,weight=400) {
+      font(size,weight);
+      return String(value || "—").split(/\r\n?|\n/).flatMap(paragraph=>{
+        const result=[];
+        let line="";
+        for (const word of paragraph.split(/\s+/).filter(Boolean)) {
+          const candidate=line ? line+" "+word : word;
+          if (ctx.measureText(candidate).width<=maxWidth) {
+            line=candidate;
+            continue;
+          }
+          if (line) result.push(line);
+          line="";
+          if (ctx.measureText(word).width<=maxWidth) {
+            line=word;
+            continue;
+          }
+          for (const character of word) {
+            if (line && ctx.measureText(line+character).width>maxWidth) {
+              result.push(line);
+              line="";
+            }
+            line+=character;
+          }
+        }
+        if (line || !result.length) result.push(line);
+        return result;
+      });
+    }
+    function header() {
+      card(87,77,1066,281,colors.blue,false,30);
+      text("Bodrum Sonsuz Sanat",127,131,25,colors.white,{weight:700});
+      text("Üç Dönemlik Değerlendirme",127,223,56,colors.white,{weight:700,serif:true,maxWidth:985});
+      const nameLines=lines(studentName,985,38,700);
+      if (nameLines.length===2) {
+        text(nameLines[0],127,273,35,colors.white,{weight:700});
+        text(nameLines[1],127,320,35,colors.white,{weight:700});
+      } else {
+        text(studentName,127,304,37.5,colors.white,{weight:700,maxWidth:985});
+      }
+    }
+    function footer() {
+      text("Değerlendirmeye telafi dersleri dahil edilmemiştir.",87,1633,20,colors.caption);
+    }
+    function adviceCard(y,paragraphLines) {
+      const cardHeight = Math.max(Math.min(266,1590-y),178+(paragraphLines.length-1)*44);
+      card(87,y,1066,cardHeight,colors.advice);
+      text("Öğretmen tavsiyesi",125,y+70,35,colors.heading,{weight:700});
+      paragraphLines.forEach((line,index)=>text(line,125,y+135+index*44,29,colors.ink));
+    }
+    return { canvas, ctx, text, card, bar, lines, header, footer, adviceCard };
+  }
+
+  const report = page();
+  report.header();
+  report.text("Ders Verileri",87,447,37,colors.heading,{weight:700});
+  report.text("Genel Not",999,441,28,colors.heading,{align:"right",weight:700});
+  report.text(Number.isFinite(model.overall) ? number(model.overall)+" / 100" : "—",
+    1153,441,28,colors.heading,{align:"right",weight:700});
+
+  const metricCards = [
+    {title:"Katılım",data:model.attendance,label:"Normal derse katıldı",note:"Gününde ve saatinde"},
+    {title:"Ödev",data:model.homework,label:"Ödevi tamamladı",
+      note:number(model.homework.partial)+" kısmen yaptı  ·  "+number(model.homework.notDone)+" yapmadı"},
+    {title:"Ders hedefleri",data:model.goals,label:"Hedefe ulaştı",
+      note:number(model.goals.partial)+" kısmen ulaştı  ·  "+number(model.goals.notDone)+" ulaşamadı"},
+  ];
+  metricCards.forEach(({title,data,label,note},index)=>{
+    const x=87+index*362, left=x+28, right=x+314;
+    report.card(x,475,342,248,colors.white,true,22);
+    report.text(title,left,522,25,colors.heading,{weight:700});
+    report.text(number(data.done)+" / "+number(data.total),left,595,56,colors.ink,{weight:700,maxWidth:216});
+    report.text(score(data.score),right,582,25,accent(data.score),{align:"right",weight:700});
+    report.text(label,left,632,21,colors.caption);
+    report.bar(left,650,286,data.score);
+    report.text(note,left,698,19,colors.caption,{maxWidth:286});
+  });
+
+  report.card(87,760,1066,249,colors.activity);
+  report.text("Aktif ders süresi",119,811,26,colors.blue,{weight:700});
+  report.text(Number.isFinite(model.active.averageMinutes) ? number(model.active.averageMinutes)+" dakika" : "—",
+    119,881,54,colors.heading,{weight:700});
+  report.bar(119,919,1002,model.active.score);
+  const scheduledAverage = model.active.total>0 && Number.isFinite(model.active.scheduledMinutes)
+    ? model.active.scheduledMinutes/model.active.total : null;
+  const activityNote = Number.isFinite(scheduledAverage) && scheduledAverage>0
+    ? number(scheduledAverage)+" dakikalık ders üzerinden" : "Planlanan ders süresi kaydedilmemiş";
+  report.text(activityNote,119,973,21,colors.caption);
+  report.text(score(model.active.score),1121,973,26,accent(model.active.score),{align:"right",weight:700});
+
+  const groups = [
+    { x:87, title:"Güçlü yönler", labels:model.strengths, color:colors.blue },
+    { x:633, title:"Çalışma önceliği", labels:model.priorities, color:colors.attention },
+  ];
+  const lineCount = Math.max(...groups.map(group=>group.labels.length));
+  const lineGap = lineCount>3 ? 35 : 52;
+  const technicalHeight = Math.max(217,149+(lineCount-1)*lineGap);
+  groups.forEach(({x,title,labels,color})=>{
+    report.card(x,1054,520,technicalHeight,colors.white,true,22);
+    report.text(title,x+30,1117,32,color,{weight:700});
+    if (!labels.length) report.text("—",x+30,1175,25,colors.caption);
+    labels.forEach((label,index)=>{
+      const y=1175+index*lineGap;
+      report.ctx.beginPath();
+      report.ctx.arc(x+36,y-6,5,0,2*Math.PI);
+      report.ctx.fillStyle=color;
+      report.ctx.fill();
+      report.text(label,x+60,y,lineCount>3?24:26,colors.ink,{maxWidth:430});
+    });
+  });
+
+  const adviceStart = 1054+technicalHeight+48;
+  const adviceLines = report.lines(String(advice || "").trim().replace(/\s+/g," "),990,29);
+  const firstPageCapacity = Math.max(1,Math.floor((1590-adviceStart-178)/44)+1);
+  report.adviceCard(adviceStart,adviceLines.slice(0,firstPageCapacity));
+  report.footer();
+
+  async function jpeg(canvas) {
+    const blob = await new Promise((resolve,reject)=>canvas.toBlob(
+      result=>result ? resolve(result) : reject(new Error("PDF görüntüsü oluşturulamadı.")), "image/jpeg", .94,
+    ));
+    return { jpegBytes:new Uint8Array(await blob.arrayBuffer()), width:canvas.width, height:canvas.height };
+  }
+  const first = await jpeg(report.canvas);
+  const additionalPages = [];
+  const remaining = adviceLines.slice(firstPageCapacity);
+  const continuationCapacity = 23;
+  for (let start=0; start<remaining.length; start+=continuationCapacity) {
+    const continuation = page();
+    continuation.header();
+    continuation.adviceCard(419,remaining.slice(start,start+continuationCapacity));
+    continuation.footer();
+    additionalPages.push(await jpeg(continuation.canvas));
+  }
+  return {
+    bytes:jpegImagePdfBytes(first.jpegBytes,first.width,first.height,false,additionalPages),
+    pageImages:[first,...additionalPages].map(page=>new Blob([page.jpegBytes],{type:"image/jpeg"})),
+  };
+}
+
+function threePeriodScoreText(score) {
+  return Number.isFinite(score) ? score.toLocaleString("tr-TR", {maximumFractionDigits:1}) : "—";
+}
+
+function threePeriodDateRange(report) {
+  const format=new Intl.DateTimeFormat("tr-TR",{day:"numeric",month:"short",year:"numeric",timeZone:"Europe/Istanbul"});
+  return format.format(new Date(report.periodStart))+" – "+format.format(new Date(report.periodEnd));
+}
+
+function threePeriodPdfName(name) {
+  const safeName=String(name || "").replace(/[^\p{L}\p{N} -]/gu,"").trim().replace(/ +/g,"-").slice(0,100);
+  return (safeName || "Ogrenci")+"-Uc-Donemlik-Degerlendirme.pdf";
+}
+
+function threePeriodPdfBase64(bytes) {
+  const chunks=[];
+  for(let start=0;start<bytes.length;start+=8192) chunks.push(String.fromCharCode(...bytes.subarray(start,start+8192)));
+  return btoa(chunks.join(""));
+}
+
+function threePeriodPdfFile(report, base64) {
+  if(typeof base64!=="string" || base64.length>Math.ceil(8*1024*1024/3)*4) throw new Error("Arşivdeki PDF okunamadı.");
+  const binary=atob(base64);
+  if(!binary.startsWith("%PDF-")) throw new Error("Arşivdeki PDF doğrulanamadı.");
+  return new File([Uint8Array.from(binary,character=>character.charCodeAt(0))],threePeriodPdfName(report.studentName),{type:"application/pdf"});
+}
+
+function validThreePeriodReportRow(row,branchId) {
+  return !!row && typeof row.id==="string" && row.id.length>0
+    && (row.branchId===undefined || row.branchId===branchId)
+    && typeof row.studentId==="string" && typeof row.studentName==="string"
+    && Array.isArray(row.periodKeys) && row.periodKeys.length===3 && row.periodKeys.every(key=>typeof key==="string")
+    && Array.isArray(row.periodLessonIds) && row.periodLessonIds.length===3
+    && row.periodLessonIds.every(ids=>Array.isArray(ids) && ids.length>0 && ids.every(id=>typeof id==="string"))
+    && typeof row.periodStart==="string" && Number.isFinite(Date.parse(row.periodStart))
+    && typeof row.periodEnd==="string" && Number.isFinite(Date.parse(row.periodEnd))
+    && typeof row.createdAt==="string" && Number.isFinite(Date.parse(row.createdAt))
+    && (row.overall===null || Number.isFinite(row.overall) && row.overall>=0 && row.overall<=100);
+}
+
+function ThreePeriodDraftSheet({draft,student,advice,busy,error,onAdvice,onPreview,onClose}) {
+  const model=draft.model;
+  const validVersion=student?.record_version===draft.recordVersion;
+  const metrics=[
+    ["Katılım",model.attendance.score,model.attendance.done+" / "+model.attendance.total+" normal ders"],
+    ["Ödev",model.homework.score,model.homework.total ? model.homework.done+" tamam · "+model.homework.partial+" kısmen · "+model.homework.notDone+" yapılmadı" : "Kayıtlı kontrol yok"],
+    ["Ders hedefleri",model.goals.score,model.goals.total ? model.goals.done+" ulaşıldı · "+model.goals.partial+" kısmen · "+model.goals.notDone+" ulaşılmadı" : "Kayıtlı sonuç yok"],
+    ["Aktif ders süresi",model.active.score,model.active.total ? threePeriodScoreText(model.active.averageMinutes)+" dk ortalama · "+model.active.total+" ders" : "Kayıtlı süre yok"],
+  ];
+  return <Sheet title="Üç Dönemlik Değerlendirme" subtitle={model.studentName} onClose={()=>{if(!busy)onClose();}}>
+    <p style={{margin:"0 0 12px",color:"#476279",fontSize:13}}>{threePeriodDateRange(model)} · {model.instrument || "Enstrüman bilgisi yok"}</p>
+    <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,140px),1fr))",gap:8}}>
+      {metrics.map(([label,score,text])=><div key={label} style={{padding:10,background:"#eaf4fb",borderRadius:9,minWidth:0}}>
+        <strong style={{fontSize:13,color:"#123b57"}}>{label}</strong>
+        <p style={{margin:"4px 0",fontWeight:850,color:"#006ba8"}}>{threePeriodScoreText(score)}{Number.isFinite(score)?" / 100":""}</p>
+        <p style={{margin:0,color:"#476279",fontSize:12}}>{text}</p>
+      </div>)}
+    </div>
+    <p style={{fontWeight:850,color:"#123b57"}}>Genel Not {threePeriodScoreText(model.overall)}{Number.isFinite(model.overall)?" / 100":""}</p>
+    <h3 style={{fontSize:14,margin:"14px 0 6px",color:"#123b57"}}>Teknik değerlendirme</h3>
+    {model.technical.length ? <ul style={{listStyle:"none",padding:0,margin:"0 0 12px"}}>
+      {model.technical.map(row=><li key={row.id} style={{display:"flex",justifyContent:"space-between",gap:8,padding:"6px 0",borderBottom:"1px solid #d8e5ef",fontSize:13}}>
+        <span>{row.label}</span><strong style={{textAlign:"right"}}>{threePeriodScoreText(row.score)}{Number.isFinite(row.score)?" / 100":""} · {row.total} ders</strong>
+      </li>)}
+    </ul> : <p style={{fontSize:13,color:"#476279"}}>Uygun teknik değerlendirme kaydı yok.</p>}
+    <p style={{fontSize:13,margin:"9px 0",color:"#123b57"}}><strong>Güçlü yönler</strong> <span>{model.strengths.length?model.strengths.join(", "):"—"}</span></p>
+    <p style={{fontSize:13,margin:"9px 0",color:"#123b57"}}><strong>Çalışma önceliği</strong> <span>{model.priorities.length?model.priorities.join(", "):"—"}</span></p>
+    <label htmlFor="three-period-advice" style={LBL}>Öğretmen tavsiyesi</label>
+    <textarea id="three-period-advice" style={{...INP,minHeight:85,resize:"vertical"}} maxLength={2000} value={advice}
+      onChange={event=>onAdvice(event.target.value)} disabled={busy} placeholder="Veliyle paylaşmak istediğiniz tavsiyeyi yazın." />
+    {!validVersion ? <p role="alert" style={{fontSize:13,color:"#b91c1c"}}>Ders kayıtları değişti. Raporu yeniden açarak güncel verileri kontrol edin.</p> : null}
+    {error ? <p role="alert" style={{fontSize:13,color:"#b91c1c"}}>{error}</p> : null}
+    <Btn bg="#006ba8" onClick={()=>onPreview(advice.trim())} disabled={busy || !validVersion || !advice.trim()}>
+      {busy ? "PDF hazırlanıyor…" : "PDF’i Önizle"}
+    </Btn>
+    <Btn bg="#111" outline disabled={busy} onClick={onClose}>Kapat</Btn>
+  </Sheet>;
+}
+
+function ThreePeriodPreviewSheet({draft,preview,student,busy,error,retry,isCurrent,onArchive,onEdit,onClose}) {
+  const [urls,setUrls]=useState(null);
+  useEffect(()=>{
+    const pdf=URL.createObjectURL(preview.file);
+    const pages=preview.pageImages.map(image=>URL.createObjectURL(image));
+    setUrls({pdf,pages});
+    return ()=>{URL.revokeObjectURL(pdf);pages.forEach(url=>URL.revokeObjectURL(url));};
+  },[preview]);
+  const validVersion=student?.record_version===draft.recordVersion;
+  return <Sheet title="Veli Raporu Önizlemesi" subtitle={draft.model.studentName} onClose={()=>{if(!busy)onClose();}}>
+    {urls ? <>
+      <p style={{margin:"0 0 9px"}}><a href={urls.pdf} target="_blank" rel="noopener noreferrer" onClick={event=>{if(!isCurrent())event.preventDefault();}}>PDF’i Aç</a></p>
+      {urls.pages.map((url,index)=><img key={url} src={url} alt={"Veli raporu önizlemesi "+(index+1)+". sayfa"}
+        style={{display:"block",width:"100%",height:"auto",marginBottom:10,border:"1px solid #d8e5ef",borderRadius:8}} />)}
+    </> : null}
+    {!validVersion ? <p role="alert" style={{fontSize:13,color:"#b91c1c"}}>Ders kayıtları değişti. Raporu yeniden açarak güncel verileri kontrol edin.</p> : null}
+    {error ? <p role="alert" style={{fontSize:13,color:"#b91c1c"}}>{error}</p> : null}
+    <Btn bg="#006ba8" onClick={onArchive} disabled={busy || !urls || !retry && !validVersion}>
+      {busy ? "Arşiv kontrol ediliyor…" : retry ? "Arşiv Kaydını Yeniden Kontrol Et" : "PDF’i Arşivle"}
+    </Btn>
+    <Btn bg="#111" outline disabled={busy || retry} onClick={onEdit}>Tavsiyeyi Düzenle</Btn>
+    <Btn bg="#111" outline disabled={busy} onClick={onClose}>Kapat</Btn>
+  </Sheet>;
+}
+
+function ThreePeriodSavedSheet({file,report,student,branchId,isCurrent,onClose}) {
+  const [url,setUrl]=useState(""),[error,setError]=useState("");
+  const [sharing,setSharing]=useState(false);
+  const mounted=useRef(false),sharingRef=useRef(false),reserved=useRef(null);
+  const current=()=>mounted.current && isCurrent();
+  useEffect(()=>{
+    mounted.current=true;
+    const objectUrl=URL.createObjectURL(file);
+    setUrl(objectUrl);
+    return ()=>{
+      mounted.current=false;
+      URL.revokeObjectURL(objectUrl);
+      reserved.current?.close();
+      reserved.current=null;
+    };
+  },[file]);
+  const phone=calendarAvailabilityPhone(student?.phone);
+  const download=()=>{
+    const link=document.createElement("a");
+    link.href=url;link.download=file.name;
+    document.body.appendChild(link);link.click();link.remove();
+  };
+  const share=async()=>{
+    if(!url || !current() || sharingRef.current)return;
+    sharingRef.current=true;setSharing(true);
+    const message="Merhaba, üç dönemlik değerlendirme raporunu iletiyorum.\n\nBodrum Sonsuz Sanat";
+    setError("");
+    try {
+      if(navigator.share && navigator.canShare?.({files:[file]})) {
+        await navigator.share({files:[file],title:"Üç Dönemlik Değerlendirme",text:message});
+        return;
+      }
+      if(!phone || student?.id!==report.studentId || student?.branch_id!==branchId) return;
+      const chat=window.open("about:blank","_blank");
+      if(!chat)throw new Error("WhatsApp penceresi engellendi. PDF’i indirip sohbetten ekleyebilirsiniz.");
+      reserved.current=chat;
+      chat.opener=null;
+      const {data,error:readError}=await timedSingleLessonRequest(()=>supabase.from("students").select("id,branch_id,phone")
+        .eq("id",report.studentId).eq("branch_id",branchId).single());
+      if(!current())return;
+      if(readError || data?.id!==report.studentId || data.branch_id!==branchId)
+        throw new Error("Güncel veli telefonu doğrulanamadı. Bağlantıyı kontrol edip yeniden deneyin.");
+      const verifiedPhone=calendarAvailabilityPhone(data.phone);
+      if(!verifiedPhone || verifiedPhone!==phone)
+        throw new Error("Veli telefonu değişti. CRM’i yenileyip raporu tekrar açın.");
+      if(chat.closed)throw new Error("WhatsApp penceresi kapatıldı. Yeniden deneyebilirsiniz.");
+      chat.location.replace("https://wa.me/"+verifiedPhone+"?text="+encodeURIComponent(message));
+      reserved.current=null;
+      download();
+    } catch(problem) {
+      if(problem?.name!=="AbortError" && current())setError(problem?.message || "PDF paylaşılamadı.");
+    } finally {
+      reserved.current?.close();
+      reserved.current=null;
+      sharingRef.current=false;
+      if(current())setSharing(false);
+    }
+  };
+  return <Sheet title="Veli Raporu" subtitle={report.studentName} onClose={onClose}>
+    <p style={{fontSize:13,color:"#476279"}}>{threePeriodDateRange(report)} · Arşive kaydedildi</p>
+    {url ? <div style={{display:"flex",gap:10,flexWrap:"wrap",marginBottom:12}}>
+      <a href={url} target="_blank" rel="noopener noreferrer" onClick={event=>{if(!isCurrent())event.preventDefault();}}>PDF’i Aç</a>
+      <a href={url} download={file.name} onClick={event=>{if(!isCurrent())event.preventDefault();}}>PDF’i İndir</a>
+    </div> : null}
+    {phone || !!navigator.share ? <Btn bg="#12834a" onClick={share} disabled={!url || sharing}>{sharing ? "Paylaşım hazırlanıyor…" : "WhatsApp’tan Gönder"}</Btn> : null}
+    {phone && !navigator.canShare?.({files:[file]}) ? <p style={{fontSize:12,color:"#476279"}}>WhatsApp açıldığında indirilen PDF’i sohbete ekleyebilirsiniz.</p> : null}
+    {error ? <p role="alert" style={{fontSize:13,color:"#b91c1c"}}>{error}</p> : null}
+    <Btn bg="#111" outline onClick={onClose}>Kapat</Btn>
+  </Sheet>;
+}
+
+function ThreePeriodReportsPanel({students,scopeRef,runWrite}) {
+  const scope=scopeRef.current;
+  const scopeKey=pieceUpdateScopeKey(scope);
+  const alive=useRef(false),busyRef=useRef(false),pending=useRef(null),reading=useRef(0);
+  const [archive,setArchive]=useState(null),[error,setError]=useState(""),[saveError,setSaveError]=useState("");
+  const [draft,setDraft]=useState(null),[saved,setSaved]=useState(null),[busy,setBusy]=useState(false);
+  const [advice,setAdvice]=useState(""),[preview,setPreview]=useState(null);
+  const [now,setNow]=useState(()=>new Date());
+  const isCurrent=()=>alive.current && scopeRef.current?.ready && pieceUpdateScopeKey(scopeRef.current)===scopeKey;
+
+  const loadArchive=async()=>{
+    const request=++reading.current;
+    const active=()=>isCurrent() && reading.current===request;
+    setArchive(null);setError("");
+    try {
+      const {data,error:problem}=await timedSingleLessonRequest(()=>supabase.rpc("read_three_period_reports_v338",{p_branch_id:scope.branchId}));
+      if(!active())return;
+      if(problem || typeof data?.cutoff!=="string" || !Number.isFinite(Date.parse(data.cutoff)) || !Array.isArray(data.reports)
+        || !data.reports.every(row=>validThreePeriodReportRow(row,scope.branchId))
+        || new Set(data.reports.map(row=>row.id)).size!==data.reports.length)
+        throw new Error("Üç dönemlik rapor arşivi okunamadı. Kurulumu ve şube erişimini kontrol edin.");
+      setArchive(data);
+    } catch(problem) {
+      if(active())setError(problem?.message || "Rapor arşivi okunamadı.");
+    }
+  };
+
+  useEffect(()=>{
+    alive.current=true;
+    void loadArchive();
+    const updateClock=()=>setNow(new Date());
+    const timer=window.setInterval(updateClock,60000);
+    window.addEventListener("focus",updateClock);
+    return ()=>{alive.current=false;++reading.current;window.clearInterval(timer);window.removeEventListener("focus",updateClock);};
+  },[scopeKey]);
+
+  const branchStudents=useMemo(()=>students.filter(student=>student.branch_id===scope.branchId),[students,scope.branchId]);
+  const readyRows=useMemo(()=>archive ? branchStudents.flatMap(student=>{
+    const model=threePeriodReportWindows(student,archive.cutoff,archive.reports,now)[0];
+    return model ? [{student,model}] : [];
+  }).sort((a,b)=>a.model.studentName.localeCompare(b.model.studentName,"tr")) : [],[archive,branchStudents,now]);
+  const draftStudent=branchStudents.find(student=>student.id===draft?.model.studentId);
+
+  const readPdf=async id=>{
+    const {data,error:problem}=await timedSingleLessonRequest(()=>supabase.rpc("read_three_period_report_pdf_v338",{p_branch_id:scope.branchId,p_report_id:id}));
+    if(!isCurrent() || problem || !validThreePeriodReportRow(data?.report,scope.branchId) || data.report.id!==id) return null;
+    return data;
+  };
+  const openArchived=async row=>{
+    if(!isCurrent() || busyRef.current)return;
+    busyRef.current=true;setBusy(true);setError("");
+    try {
+      const data=await readPdf(row.id);
+      if(!isCurrent())return;
+      if(!data || data.report.studentId!==row.studentId) throw new Error("Arşivdeki PDF açılmadı. Yeniden deneyebilirsiniz.");
+      setSaved({report:data.report,file:threePeriodPdfFile(data.report,data.pdfBase64)});
+    } catch(problem) {
+      if(isCurrent())setError(problem?.message || "PDF açılmadı.");
+    } finally {busyRef.current=false;if(isCurrent())setBusy(false);}
+  };
+
+  const previewDraft=async note=>{
+    if(!draft || !isCurrent() || busyRef.current)return;
+    busyRef.current=true;setBusy(true);setSaveError("");
+    try {
+      if(!note || !draftStudent || draftStudent.record_version!==draft.recordVersion) throw new Error("Ders kayıtları değişti. Raporu yeniden açın.");
+      const document=await threePeriodReportDocument(draft.model,note);
+      if(!isCurrent())return;
+      setPreview({advice:note,pageImages:document.pageImages,
+        file:new File([document.bytes],threePeriodPdfName(draft.model.studentName),{type:"application/pdf"})});
+    } catch(problem) {
+      if(isCurrent())setSaveError(problem?.message || "PDF önizlemesi hazırlanmadı.");
+    } finally {busyRef.current=false;if(isCurrent())setBusy(false);}
+  };
+
+  const saveDraft=async()=>{
+    if(!draft || !preview || !isCurrent() || busyRef.current)return;
+    busyRef.current=true;setBusy(true);setSaveError("");
+    try {
+      if(!pending.current) {
+        if(!draftStudent || draftStudent.record_version!==draft.recordVersion) throw new Error("Ders kayıtları değişti. Raporu yeniden açın.");
+        const pdfBytes=new Uint8Array(await preview.file.arrayBuffer());
+        if(!isCurrent())return;
+        const {studentId,periodKeys,periodLessonIds,periodStart,periodEnd}=draft.model;
+        pending.current={operationId:crypto.randomUUID(),branchId:scope.branchId,studentId,expectedRecordVersion:draft.recordVersion,
+          periodKeys,periodLessonIds,periodStart,periodEnd,snapshot:{...draft.model,advice:preview.advice},pdfBase64:threePeriodPdfBase64(pdfBytes)};
+      }
+      const request=pending.current;
+      const matching=row=>validThreePeriodReportRow(row,scope.branchId) && row.id===request.operationId && row.studentId===request.studentId
+        && JSON.stringify(row.periodKeys)===JSON.stringify(request.periodKeys);
+      let receipt=null,saveProblem=null;
+      try {
+        const result=await runWrite(()=>timedSingleLessonRequest(()=>supabase.rpc("save_three_period_report_v338",{p_request:request})));
+        saveProblem=result.error;
+        if(!saveProblem && matching(result.data))receipt=result.data;
+      } catch { /* An interrupted response can follow a completed save. */ }
+      if(!isCurrent())return;
+      let confirmedPdf=request.pdfBase64;
+      if(!receipt) {
+        const verified=await readPdf(request.operationId);
+        if(!isCurrent())return;
+        if(verified && matching(verified.report) && verified.pdfBase64===request.pdfBase64) {
+          receipt=verified.report;confirmedPdf=verified.pdfBase64;
+        }
+      }
+      if(!receipt && saveProblem?.message?.startsWith("THREE_PERIOD_REPORT_")) {
+        pending.current=null;
+        throw new Error("Güncel ders verileri veya rapor arşivi bu kaydı doğrulamadı. CRM’i yenileyip değerlendirmeyi yeniden açın.");
+      }
+      if(!receipt)throw new Error("Arşiv kaydı doğrulanamadı. Aynı PDF ve işlem kimliğiyle yeniden deneyebilirsiniz.");
+      const file=threePeriodPdfFile(receipt,confirmedPdf);
+      setArchive(previous=>previous && {...previous,reports:[receipt,...previous.reports.filter(row=>row.id!==receipt.id)]});
+      pending.current=null;setDraft(null);setPreview(null);setAdvice("");setSaved({report:receipt,file});
+    } catch(problem) {
+      if(isCurrent())setSaveError(problem?.message || "PDF hazırlanmadı.");
+    } finally {busyRef.current=false;if(isCurrent())setBusy(false);}
+  };
+
+  const closeDraft=()=>{
+    if(busyRef.current)return;
+    pending.current=null;setDraft(null);setPreview(null);setAdvice("");void loadArchive();
+  };
+
+  return <section aria-label="Üç dönemlik değerlendirmeler" style={{...SECTION,padding:14}}>
+    <h2 style={{fontSize:17,color:"#123b57",margin:"0 0 12px"}}>Üç Dönemlik Değerlendirmeler</h2>
+    {error ? <p role="alert" style={{color:"#b91c1c",fontSize:13}}>{error} <button type="button" disabled={busy} onClick={loadArchive}>Yenile</button></p> : null}
+    {!archive && !error ? <p role="status" style={{fontSize:13}}>Raporlar yükleniyor…</p> : null}
+    {archive ? <>
+      <h3 style={{fontSize:14,color:"#123b57",margin:"12px 0 5px"}}>Hazırlanacak raporlar</h3>
+      {!readyRows.length ? <p style={{fontSize:13,color:"#476279"}}>Üç dönemi tamamlanmış yeni rapor yok.</p> : null}
+      {readyRows.map(({student,model})=><div key={student.id} style={{padding:"9px 0",borderBottom:"1px solid #d8e5ef",display:"flex",alignItems:"center",gap:10,justifyContent:"space-between",flexWrap:"wrap"}}>
+        <span style={{minWidth:0,overflowWrap:"anywhere"}}><strong>{model.studentName}</strong><br/><small>{threePeriodDateRange(model)} · {model.attendance.total} normal ders</small></span>
+        <button type="button" disabled={busy || !Number.isSafeInteger(student.record_version)} onClick={()=>{pending.current=null;setSaveError("");setPreview(null);setAdvice("");setDraft({model,recordVersion:student.record_version});}}>Değerlendirmeyi Aç</button>
+      </div>)}
+      <h3 style={{fontSize:14,color:"#123b57",margin:"17px 0 5px"}}>Rapor arşivi</h3>
+      {!archive.reports.length ? <p style={{fontSize:13,color:"#476279"}}>Arşivde rapor yok.</p> : null}
+      {archive.reports.map(row=><div key={row.id} style={{padding:"9px 0",borderBottom:"1px solid #d8e5ef",display:"flex",alignItems:"center",gap:10,justifyContent:"space-between",flexWrap:"wrap"}}>
+        <span style={{minWidth:0,overflowWrap:"anywhere"}}><strong>{row.studentName}</strong><br/><small>{threePeriodDateRange(row)} · {threePeriodScoreText(row.overall)} / 100</small></span>
+        <button type="button" disabled={busy} onClick={()=>openArchived(row)}>Veli Raporunu Aç</button>
+      </div>)}
+    </> : null}
+    {draft && !preview ? <ThreePeriodDraftSheet draft={draft} student={draftStudent} advice={advice} busy={busy}
+      error={saveError} onAdvice={setAdvice} onPreview={previewDraft} onClose={closeDraft} /> : null}
+    {draft && preview ? <ThreePeriodPreviewSheet draft={draft} preview={preview} student={draftStudent} busy={busy} error={saveError}
+      retry={!!pending.current && !!saveError} isCurrent={isCurrent} onArchive={saveDraft}
+      onEdit={()=>{setSaveError("");setPreview(null);}} onClose={closeDraft} /> : null}
+    {saved ? <ThreePeriodSavedSheet file={saved.file} report={saved.report} branchId={scope.branchId} isCurrent={isCurrent}
+      student={branchStudents.find(student=>student.id===saved.report.studentId)} onClose={()=>setSaved(null)} /> : null}
+  </section>;
+}
+
+function ThreePeriodReportsTabs({students,scopeRef,runWrite,children}) {
+  const [tab,setTab]=useState("summaries");
+  return <>
+    <div role="group" aria-label="Özet sekmeleri" style={{display:"flex",flexWrap:"wrap",gap:8,marginBottom:12}}>
+      {[[ "summaries","Özetler" ],[ "threePeriods","Üç Dönemlik Değerlendirmeler" ]].map(([key,label])=><button key={key} type="button"
+        aria-pressed={tab===key} onClick={()=>setTab(key)} style={{border:"1px solid #d8e5ef",borderRadius:10,padding:"7px 10px",
+          background:tab===key?"#006ba8":"#fff",color:tab===key?"#fff":"#123b57",fontFamily:"inherit",fontWeight:750,cursor:"pointer"}}>{label}</button>)}
+    </div>
+    {tab==="summaries" ? children : scopeRef.current?.ready ? <ThreePeriodReportsPanel students={students} scopeRef={scopeRef} runWrite={runWrite}/>
+      : <p role="status" style={{fontSize:13,color:"#476279"}}>Raporları açmak için şube verilerinin ve bağlantının hazır olması gerekiyor.</p>}
+  </>;
 }
