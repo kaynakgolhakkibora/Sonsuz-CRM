@@ -4636,7 +4636,7 @@ function LessonGoalFields({ value, onChange, scoringVersion, inactive, disabled 
   const id=useId();
   const maximum=lessonGoalMaximumForModel(scoringVersion);
   return <fieldset disabled={disabled} style={{ margin:"14px 0 0", padding:"10px 12px 12px", minWidth:0, border:"1px solid #c7d2fe", borderRadius:12 }}>
-    <legend style={{ padding:"0 5px", fontSize:13, fontWeight:800, color:"#3730a3" }}>Ders Hedefi · {maximum} puan</legend>
+    <legend style={{ padding:"0 5px", fontSize:13, fontWeight:800, color:"#3730a3" }}>Ders Hedefi</legend>
     <label htmlFor={id+"-text"} style={{...LBL,marginTop:0}}>Ders Hedefi</label>
     <input id={id+"-text"} style={INP} value={value.text} maxLength={LESSON_GOAL_TEXT_LIMIT*2} placeholder="Örn. Parçanın ilk dört ölçüsünü akıcı çalmak" onChange={event=>onChange({...value,text:event.target.value})} />
     <label htmlFor={id+"-result"} style={LBL}>Hedef Sonucu</label>
