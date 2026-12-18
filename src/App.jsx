@@ -112,6 +112,15 @@ function authSessionIdentity(session) {
   } catch { return ""; }
 }
 const SUPABASE_AUTH_STORAGE = createCrmAuthStorage();
+// A token can rotate before React commits the SDK event. Only follow the same
+// user + session in the selected store, and only to lock for re-verification.
+function verificationSession(identity, epoch) {
+  if (!identity || !SUPABASE_AUTH_STORAGE || epoch !== SUPABASE_AUTH_STORAGE.epoch) return null;
+  try {
+    const current = JSON.parse(SUPABASE_AUTH_STORAGE.getItem(SUPABASE_AUTH_STORAGE_KEY) || "null");
+    return authSessionIdentity(current) === identity && SUPABASE_AUTH_STORAGE.matches(current, epoch) ? current : null;
+  } catch { return null; }
+}
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth:{ persistSession:true, storageKey:SUPABASE_AUTH_STORAGE_KEY, ...(SUPABASE_AUTH_STORAGE ? { storage:SUPABASE_AUTH_STORAGE } : {}) },
 });
@@ -3119,29 +3128,24 @@ function ekDersTypeLabel(type) {
 function hasPaymentForPackage(student, info) {
   if (!info) return false;
   const payments = (student.odemeler || []).filter(o => !o.sadeceEkDers);
-  if (info.packageBoundaryVersion===1 || info.packageBoundaryVersion===2) {
-    return payments.some(o=>o.packageId===info.packageId || (
-      Array.isArray(o.packageLessonIds) && o.packageLessonIds.length===info.lessonIds.length
-      && new Set(o.packageLessonIds).size===info.lessonIds.length
-      && info.lessonIds.every(id=>o.packageLessonIds.includes(id))
-    ));
-  }
+  const independent = info.packageBoundaryVersion === 1 || info.packageBoundaryVersion === 2;
   return payments.some((o, i) => {
-    if (info.packageId) {
-      return (
-        o.packageId === info.packageId ||
-        o.packageStart === info.startKey ||
-        o.package_index === info.packageIndex ||
-        o.packageIndex === info.packageIndex ||
-        i === info.packageIndex
-      );
+    // Kayıtlı bağ başka bir paketi gösteriyorsa daha zayıf bir eşleşmeye geçme.
+    if (o.packageId != null && o.packageId !== "") return o.packageId === info.packageId;
+    const ids = o.packageLessonIds;
+    if (ids != null && !Array.isArray(ids)) return false;
+    if (ids?.length) {
+      if (ids.length !== info.lessonIds.length || ids.length !== info.packageSize) return false;
+      const unique = new Set(ids);
+      return unique.size === ids.length && new Set(info.lessonIds).size === ids.length
+        && info.lessonIds.every(id => id && unique.has(id));
     }
-    return (
-      o.packageStart === info.startKey ||
-      o.package_index === info.packageIndex ||
-      o.packageIndex === info.packageIndex ||
-      i === info.packageIndex
-    );
+    if (independent) return false;
+    if (o.packageStart) return o.packageStart === info.startKey;
+    if (!Number.isInteger(info.packageIndex) || info.packageIndex < 0) return false;
+    const savedIndex = o.packageIndex ?? o.package_index;
+    // Yalnızca bağlantısız eski ödemelerde Ek Ders hariç özgün sırayı koru.
+    return savedIndex != null ? savedIndex === info.packageIndex : i === info.packageIndex;
   });
 }
 
@@ -4669,21 +4673,45 @@ function MakeupCancellationReasonOptions({ value, onChange, disabled=false }) {
   </fieldset>;
 }
 
-function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluationMessage, saving=false, corrected=false, periodGoalPrompt=false, periodGoalContext, onPeriodGoalsSave }) {
+// Only the open form can supply a draft. Nothing is written to browser storage.
+function useMfaForm(formRef, read) {
+  useLayoutEffect(() => {
+    if (!formRef || !read) return;
+    formRef.current = read;
+    return () => { if (formRef.current === read) formRef.current = null; };
+  }, [formRef, read]);
+}
+
+// Only the pre-request hook's explicit refusal proves that this write never ran.
+function saveNeedsVerification(result) {
+  return result?.data == null && result?.timedOut === false
+    && result.error?.code === "42501" && result.error.message === "CRM_MFA_REQUIRED";
+}
+
+function paymentDraftTarget(student) {
+  const info = currentPaymentDueInfo(student) || nextPayablePackageInfo(student);
+  if (!info) return null;
+  return {
+    key:paymentNoticeKey(student,info),
+    charges:programJSON([student.ucret,unpaidEkDersler(student).map(extra=>[extraLessonPaymentRef(extra),extra.fee])]),
+  };
+}
+
+function ActionSheet({ formRef, resume, student, lessonId, onClose, onBack, onAction, onEvaluationMessage, saving=false, corrected=false, periodGoalPrompt=false, periodGoalContext, onPeriodGoalsSave }) {
   const lesson = lessonId ? student.schedule.find(l=>l.id===lessonId) : student.schedule.find(l=>l.status==="upcoming");
   const previousHomework = homeworkForLessonCheck(student, lesson);
   const lessonCheckRef = homeworkCheckRef("lesson", lesson?.id);
   const checkedHomework = homeworkCheckedInOccurrence(student, lessonCheckRef);
   const homeworkToEvaluate = previousHomework || checkedHomework;
-  const [step, setStep] = useState("main");
-  const [note, setNote] = useState(lesson?.note || "");
-  const [activeMinutes, setActiveMinutes] = useState(lesson?.activeMinutes ?? lesson?.active_minutes ?? "");
-  const [taskFocusMinutes, setTaskFocusMinutes] = useState(lesson?.taskFocusMinutes ?? lesson?.task_focus_minutes ?? lesson?.focusMinutes ?? lesson?.focus_minutes ?? "");
-  const [redirectionCount, setRedirectionCount] = useState(lesson?.redirectionCount ?? lesson?.redirection_count ?? "");
-  const [lessonFocus, setLessonFocus] = useState(lesson?.lessonFocus || lesson?.lesson_focus || "");
-  const [homework, setHomework] = useState(lesson?.homework || "");
-  const [homeworkStatus, setHomeworkStatus] = useState(homeworkToEvaluate?.homeworkCheckedInRef === lessonCheckRef ? (homeworkToEvaluate.homeworkStatus || "") : "");
-  const [correctionReason, setCorrectionReason] = useState("");
+  const [step, setStep] = useState(resume ? "attended" : "main");
+  const [note, setNote] = useState(()=>resume?.note ?? (lesson?.note || ""));
+  const [activeMinutes, setActiveMinutes] = useState(()=>resume?.activeMinutes ?? (lesson?.activeMinutes ?? lesson?.active_minutes ?? ""));
+  const [taskFocusMinutes, setTaskFocusMinutes] = useState(()=>resume?.taskFocusMinutes ?? (lesson?.taskFocusMinutes ?? lesson?.task_focus_minutes ?? lesson?.focusMinutes ?? lesson?.focus_minutes ?? ""));
+  const [redirectionCount, setRedirectionCount] = useState(()=>resume?.redirectionCount ?? (lesson?.redirectionCount ?? lesson?.redirection_count ?? ""));
+  const [lessonFocus, setLessonFocus] = useState(()=>resume?.lessonFocus ?? (lesson?.lessonFocus || lesson?.lesson_focus || ""));
+  const [homework, setHomework] = useState(()=>resume?.homework ?? (lesson?.homework || ""));
+  const [homeworkStatus, setHomeworkStatus] = useState(()=>resume?.homeworkStatus ?? (homeworkToEvaluate?.homeworkCheckedInRef === lessonCheckRef ? (homeworkToEvaluate.homeworkStatus || "") : ""));
+  const [correctionReason, setCorrectionReason] = useState(resume?.correctionReason ?? "");
   const [formError, setFormError] = useState("");
   const correctionReasonRef = useRef(null);
   const [periodGoalSaving,setPeriodGoalSaving]=useState(false);
@@ -4709,10 +4737,16 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
   const usesCognitive=scoringVersion === LESSON_SCORING_V200;
   const usesGoal=lessonScoringUsesGoal(scoringVersion);
   const evaluationInstrument=evaluationContext.instrument;
-  const [cognitiveMinutes,setCognitiveMinutes]=useState(lesson?.lessonScoreBreakdown?.cognitiveMinutes ?? "");
-  const [technicalAssessment,setTechnicalAssessment]=useState(()=>lesson?.lessonScoreBreakdown?.technicalAssessment || emptyTechnicalAssessment(scoringVersion));
-  const [technicalOpen,setTechnicalOpen]=useState(false);
-  const [lessonGoal,setLessonGoal]=useState(()=>recordedLessonGoal(lesson) || {text:"",status:""});
+  const [cognitiveMinutes,setCognitiveMinutes]=useState(()=>resume?.cognitiveMinutes ?? (lesson?.lessonScoreBreakdown?.cognitiveMinutes ?? ""));
+  const [technicalAssessment,setTechnicalAssessment]=useState(()=>resume?.technicalAssessment ?? (lesson?.lessonScoreBreakdown?.technicalAssessment || emptyTechnicalAssessment(scoringVersion)));
+  const [technicalOpen,setTechnicalOpen]=useState(resume?.technicalOpen ?? false);
+  const [lessonGoal,setLessonGoal]=useState(()=>resume?.lessonGoal ?? (recordedLessonGoal(lesson) || {text:"",status:""}));
+  const periodDraftRef = useRef(null);
+  useMfaForm(formRef, step === "attended" && lesson?.id ? () => ({
+    kind:"lesson", targetId:lesson.id, student, version:evaluationContext.recordVersion,
+    values:{ note, activeMinutes, taskFocusMinutes, redirectionCount, lessonFocus, homework, homeworkStatus,
+      correctionReason, cognitiveMinutes, technicalAssessment, technicalOpen, lessonGoal, periodDraft:periodDraftRef.current?.() },
+  }) : null);
   const inactive=isNewEvaluation && activeMinutes !== "" && Number(activeMinutes) === 0;
   const changeActiveMinutes=value=>{
     setActiveMinutes(value); setFormError("");
@@ -4874,7 +4908,7 @@ function ActionSheet({ student, lessonId, onClose, onBack, onAction, onEvaluatio
       </>}
       {step === "attended" && <>
         <p style={{ fontSize:13, color:"#666", marginBottom:12 }}>Ders verim bilgilerini gir.</p>
-        {periodGoalPrompt ? <FirstPeriodGoalPrompt key={periodGoalContext?.key || lesson?.id} context={periodGoalContext} onSave={onPeriodGoalsSave ? saveFirstPeriodGoals : null} disabled={saving} /> : null}
+        {periodGoalPrompt ? <FirstPeriodGoalPrompt formRef={periodDraftRef} resume={resume?.periodDraft} key={periodGoalContext?.key || lesson?.id} context={periodGoalContext} onSave={onPeriodGoalsSave ? saveFirstPeriodGoals : null} disabled={saving} /> : null}
         {homeworkToEvaluate ? <div style={{ background:"#fffbeb", border:`1px solid ${formError && !homeworkStatus?"#ef4444":"#fde68a"}`, borderRadius:12, padding:"11px 12px", marginBottom:14 }}>
           <p style={{ margin:0, fontSize:11, fontWeight:800, color:"#92400e", letterSpacing:.5 }}>ÖNCEKİ ÖDEV KONTROLÜ</p>
           <p style={{ margin:"5px 0 10px", fontSize:13, color:"#78350f", whiteSpace:"pre-wrap" }}>{homeworkToEvaluate.homework}</p>
@@ -5210,7 +5244,7 @@ function MakeupReversalSheet({ prompt, onClose, onConfirm }) {
   </Sheet>;
 }
 
-function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvaluationMessage, onReversal }) {
+function TelafiSheet({ formRef, resume, detailTab, record, student, onClose, onSave, onPlanMessage, onEvaluationMessage, onReversal }) {
   const [rightMessageOpen, setRightMessageOpen] = useState(false);
   const plannedAt = telafiPlannedAt(record);
   const telafiCheckRef = homeworkCheckRef("telafi", record?.id);
@@ -5219,19 +5253,19 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
   const homeworkToEvaluate = previousHomework || checkedHomework;
   const plannedDate = plannedAt ? dateKey(plannedAt) : turkeyDateKey();
   const plannedTime = plannedAt ? timeFromISO(plannedAt) : (student?.time || "10:00");
-  const [step, setStep] = useState(plannedAt || record.done ? "main" : "plan");
+  const [step, setStep] = useState(resume ? "attended" : (plannedAt || record.done ? "main" : "plan"));
   const [date, setDate] = useState(plannedDate);
   const [time, setTime] = useState(plannedTime);
   const [duration, setDuration] = useState(record.plannedDurationMinutes || getLessonDuration(student));
   const [note, setNote] = useState(record.plannedNote || "");
-  const [doneNote, setDoneNote] = useState(record?.doneNote || "");
-  const [activeMinutes, setActiveMinutes] = useState(record?.activeMinutes ?? "");
-  const [taskFocusMinutes, setTaskFocusMinutes] = useState(record?.taskFocusMinutes ?? record?.task_focus_minutes ?? record?.focusMinutes ?? "");
-  const [redirectionCount, setRedirectionCount] = useState(record?.redirectionCount ?? record?.redirection_count ?? "");
-  const [lessonFocus, setLessonFocus] = useState(record?.lessonFocus || record?.lesson_focus || "");
-  const [homework, setHomework] = useState(record?.homework || "");
-  const [homeworkStatus, setHomeworkStatus] = useState(homeworkToEvaluate?.homeworkCheckedInRef === telafiCheckRef ? (homeworkToEvaluate.homeworkStatus || "") : "");
-  const [correctionReason, setCorrectionReason] = useState("");
+  const [doneNote, setDoneNote] = useState(()=>resume?.doneNote ?? (record?.doneNote || ""));
+  const [activeMinutes, setActiveMinutes] = useState(()=>resume?.activeMinutes ?? (record?.activeMinutes ?? ""));
+  const [taskFocusMinutes, setTaskFocusMinutes] = useState(()=>resume?.taskFocusMinutes ?? (record?.taskFocusMinutes ?? record?.task_focus_minutes ?? record?.focusMinutes ?? ""));
+  const [redirectionCount, setRedirectionCount] = useState(()=>resume?.redirectionCount ?? (record?.redirectionCount ?? record?.redirection_count ?? ""));
+  const [lessonFocus, setLessonFocus] = useState(()=>resume?.lessonFocus ?? (record?.lessonFocus || record?.lesson_focus || ""));
+  const [homework, setHomework] = useState(()=>resume?.homework ?? (record?.homework || ""));
+  const [homeworkStatus, setHomeworkStatus] = useState(()=>resume?.homeworkStatus ?? (homeworkToEvaluate?.homeworkCheckedInRef === telafiCheckRef ? (homeworkToEvaluate.homeworkStatus || "") : ""));
+  const [correctionReason, setCorrectionReason] = useState(resume?.correctionReason ?? "");
   const [formError, setFormError] = useState("");
   const [evaluationContext]=useState(()=>({
     scoringVersion:lessonEvaluationScoringVersion(record),
@@ -5243,10 +5277,15 @@ function TelafiSheet({ record, student, onClose, onSave, onPlanMessage, onEvalua
   const usesCognitive=scoringVersion === LESSON_SCORING_V200;
   const usesGoal=lessonScoringUsesGoal(scoringVersion);
   const evaluationInstrument=evaluationContext.instrument;
-  const [cognitiveMinutes,setCognitiveMinutes]=useState(record?.lessonScoreBreakdown?.cognitiveMinutes ?? "");
-  const [technicalAssessment,setTechnicalAssessment]=useState(()=>record?.lessonScoreBreakdown?.technicalAssessment || emptyTechnicalAssessment(scoringVersion));
-  const [technicalOpen,setTechnicalOpen]=useState(false);
-  const [lessonGoal,setLessonGoal]=useState(()=>recordedLessonGoal(record) || {text:"",status:""});
+  const [cognitiveMinutes,setCognitiveMinutes]=useState(()=>resume?.cognitiveMinutes ?? (record?.lessonScoreBreakdown?.cognitiveMinutes ?? ""));
+  const [technicalAssessment,setTechnicalAssessment]=useState(()=>resume?.technicalAssessment ?? (record?.lessonScoreBreakdown?.technicalAssessment || emptyTechnicalAssessment(scoringVersion)));
+  const [technicalOpen,setTechnicalOpen]=useState(resume?.technicalOpen ?? false);
+  const [lessonGoal,setLessonGoal]=useState(()=>resume?.lessonGoal ?? (recordedLessonGoal(record) || {text:"",status:""}));
+  useMfaForm(formRef, step === "attended" && record?.id ? () => ({
+    kind:"makeup", targetId:record.id, detailTab, student, version:evaluationContext.recordVersion,
+    values:{ doneNote, activeMinutes, taskFocusMinutes, redirectionCount, lessonFocus, homework, homeworkStatus,
+      correctionReason, cognitiveMinutes, technicalAssessment, technicalOpen, lessonGoal },
+  }) : null);
   const inactive=isNewEvaluation && activeMinutes !== "" && Number(activeMinutes) === 0;
   const changeActiveMinutes=value=>{
     setActiveMinutes(value); setFormError("");
@@ -5919,14 +5958,72 @@ function EkDersOdemeSheet({ student, extra, onClose, onConfirm }) {
   );
 }
 
-function PaymentHistoryItem({ student, payment, index, onPaymentEdit, onPaymentDelete }) {
+function paymentHistoryIdentity(payment) {
+  const id = typeof payment.operationId === "string" ? payment.operationId.trim() : "";
+  return id ? "operation:"+id : "legacy:"+programJSON(payment);
+}
+
+function paymentHistoryRows(payments) {
+  const counts = new Map();
+  const rows = payments.map((payment,index) => {
+    const identity = paymentHistoryIdentity(payment);
+    const occurrence = counts.get(identity) || 0;
+    counts.set(identity,occurrence+1);
+    return { payment, index, identity, occurrence };
+  });
+  // Only repeated identities need an occurrence, counted before reversing for display.
+  return rows.reverse().map(row => ({ ...row, occurrence:counts.get(row.identity)>1 ? row.occurrence : null }));
+}
+
+function paymentHistoryTargetMatches(student, payment, target) {
+  return student.record_version===target.recordVersion && programJSON(payment)===target.snapshot
+    && (target.occurrence===null || programJSON(student.odemeler)===target.historySnapshot);
+}
+
+function PaymentHistoryItem({ student, payment, index, occurrence, onPaymentEdit, onPaymentDelete }) {
   const info = paymentDisplayInfo(student, payment, index);
   const [open, setOpen] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [date, setDate] = useState(payment.tarih || turkeyDateKey());
-  const [amount, setAmount] = useState(typeof payment.tutar === "number" ? String(payment.tutar) : "");
-  const [startKey, setStartKey] = useState(payment.packageStart || info.startKey || "");
-  const [endKey, setEndKey] = useState(payment.packageEnd || payment.packageStart || info.endKey || info.startKey || "");
+  const [draft, setDraft] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const selectedPayment = () => ({
+    studentId:student.id, branchId:student.branch_id, recordVersion:student.record_version,
+    identity:paymentHistoryIdentity(payment), snapshot:programJSON(payment),
+    occurrence, historySnapshot:occurrence===null ? null : programJSON(student.odemeler),
+  });
+  const beginEdit = () => setDraft({
+    target:selectedPayment(),
+    changes:{
+      tarih:payment.tarih || turkeyDateKey(),
+      tutar:typeof payment.tutar === "number" ? String(payment.tutar) : "",
+      packageStart:payment.packageStart || info.startKey || "",
+      packageEnd:payment.packageEnd || payment.packageStart || info.endKey || info.startKey || "",
+    },
+  });
+  const change = fields => setDraft(prev => prev && ({ ...prev, changes:{ ...prev.changes, ...fields } }));
+  const stale = draft && !paymentHistoryTargetMatches(student,payment,draft.target);
+  const saveEdit = async () => {
+    if (!draft || busy || stale) return;
+    setBusy(true);
+    try {
+      if (await onPaymentEdit(draft.target,draft.changes)) setDraft(null);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const confirmDelete = async () => {
+    if (draft || busy) return;
+    const target = selectedPayment();
+    const paidOn = calendarDateLabel(payment.tarih,{day:"numeric",month:"long",year:"numeric"}) || "Tarih belirtilmemiş";
+    const amount = typeof payment.tutar === "number" ? info.amount : String(payment.tutar ?? "").trim() || "Tutar belirtilmemiş";
+    const period = info.extraOnly ? "Ek ders ödemesi" : info.periodLong || "Dönem bilgisi yok";
+    if (!window.confirm([student.name,paidOn+" · "+amount,period,"","Bu ödeme kaydı silinsin mi?"].join("\n"))) return;
+    setBusy(true);
+    try {
+      await onPaymentDelete(target);
+    } finally {
+      setBusy(false);
+    }
+  };
   const lessonOptions = [...(student.schedule||[])].sort((a,b)=>new Date(a.date)-new Date(b.date));
   return (
     <div style={{ borderBottom:"1px solid #f0f0f0", padding:"8px 0" }}>
@@ -5960,31 +6057,36 @@ function PaymentHistoryItem({ student, payment, index, onPaymentEdit, onPaymentD
               <p style={{ margin:0, fontSize:13, color:"#374151" }}>{info.program}</p>
             </>
           ) : null}
-          {editing ? (
+          {stale && !busy ? (
+            <div role="alert" style={{ marginTop:10, color:"#991b1b", fontSize:12 }}>
+              Öğrenci kaydı değişti. Ödemeyi kontrol edip düzeltmeyi yeniden açın.
+              <button type="button" onClick={()=>setDraft(null)} style={{ marginLeft:8 }}>Kapat</button>
+            </div>
+          ) : draft ? (
             <div style={{ marginTop:10 }}>
               <label style={{ ...LBL, marginTop:0 }}>Ödeme Tarihi</label>
-              <DatePickerField dateLabel="Ödeme Tarihi" style={INP} type="date" value={date} onChange={e=>setDate(e.target.value)} />
+              <DatePickerField dateLabel="Ödeme Tarihi" style={INP} type="date" disabled={busy} value={draft.changes.tarih} onChange={e=>change({tarih:e.target.value})} />
               <label style={LBL}>Tutar (TL)</label>
-              <input style={INP} type="number" value={amount} onChange={e=>setAmount(e.target.value)} placeholder="Örn. 5600" />
+              <input style={INP} type="number" disabled={busy} value={draft.changes.tutar} onChange={e=>change({tutar:e.target.value})} placeholder="Örn. 5600" />
               <label style={LBL}>Kapsadığı İlk Ders</label>
-              <select style={INP} value={startKey} onChange={e=>setStartKey(e.target.value)}>
+              <select style={INP} disabled={busy} value={draft.changes.packageStart} onChange={e=>change({packageStart:e.target.value})}>
                 <option value="">Seçilmedi</option>
                 {lessonOptions.map(l => <option key={l.id} value={dateKey(l.date)}>{fmtDate(l.date)} - {lessonTime(student, l)}</option>)}
               </select>
               <label style={LBL}>Kapsadığı Son Ders</label>
-              <select style={INP} value={endKey} onChange={e=>setEndKey(e.target.value)}>
+              <select style={INP} disabled={busy} value={draft.changes.packageEnd} onChange={e=>change({packageEnd:e.target.value})}>
                 <option value="">Seçilmedi</option>
                 {lessonOptions.map(l => <option key={l.id} value={dateKey(l.date)}>{fmtDate(l.date)} - {lessonTime(student, l)}</option>)}
               </select>
               <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginTop:10 }}>
-                <button onClick={() => { onPaymentEdit(index, { tarih:date, tutar:amount, packageStart:startKey, packageEnd:endKey }); setEditing(false); }} style={{ background:"#10b981", color:"#fff", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>Kaydet</button>
-                <button onClick={() => { setDate(payment.tarih || ""); setAmount(typeof payment.tutar === "number" ? String(payment.tutar) : ""); setStartKey(payment.packageStart || info.startKey || ""); setEndKey(payment.packageEnd || payment.packageStart || info.endKey || info.startKey || ""); setEditing(false); }} style={{ background:"#f3f4f6", color:"#374151", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>Vazgeç</button>
+                <button disabled={busy} onClick={saveEdit} style={{ background:"#10b981", color:"#fff", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>{busy ? "Kaydediliyor…" : "Kaydet"}</button>
+                <button disabled={busy} onClick={()=>setDraft(null)} style={{ background:"#f3f4f6", color:"#374151", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>Vazgeç</button>
               </div>
             </div>
           ) : (
             <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:8, marginTop:10 }}>
-              <button onClick={() => setEditing(true)} style={{ background:"#f3f4f6", color:"#374151", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>Düzelt</button>
-              <button onClick={() => { if(window.confirm("Bu ödeme kaydı silinsin mi?")) onPaymentDelete(index); }} style={{ background:"#fee2e2", color:"#991b1b", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>Ödemeyi Sil</button>
+              <button disabled={busy} onClick={beginEdit} style={{ background:"#f3f4f6", color:"#374151", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>Düzelt</button>
+              <button disabled={busy} onClick={confirmDelete} style={{ background:"#fee2e2", color:"#991b1b", border:"none", borderRadius:10, padding:"9px 10px", fontWeight:700, cursor:"pointer", fontFamily:"inherit" }}>{busy ? "Siliniyor…" : "Ödemeyi Sil"}</button>
             </div>
           )}
         </div>
@@ -6741,10 +6843,12 @@ function PeriodGoalReadStatus({ context }) {
   return <p role="status" style={{ fontSize:12, color:"#64748b" }}>Dönem hedefleri yükleniyor…</p>;
 }
 
-function PeriodGoalPlanningForm({ state, onSave, disabled=false, onCancel, onComplete, allowDefer=false }) {
+function PeriodGoalPlanningForm({ formRef, resume, state, onSave, disabled=false, onCancel, onComplete, allowDefer=false }) {
   const [source]=useState(()=>state);
   const savedGoals=source.goals;
-  const [goals,setGoals]=useState(()=>savedGoals.length ? savedGoals : [emptyPeriodGoalDraft()]);
+  const [goals,setGoals]=useState(()=>resume && resume.revision===state.revision && resume.periodKey===state.periodKey
+    ? resume.goals : savedGoals.length ? savedGoals : [emptyPeriodGoalDraft()]);
+  useMfaForm(formRef, ()=>({periodKey:source.periodKey,revision:source.revision,goals}));
   const [busyAction,setBusyAction]=useState("");
   const [error,setError]=useState("");
   const busyRef=useRef(false);
@@ -6780,14 +6884,14 @@ function PeriodGoalPlanningForm({ state, onSave, disabled=false, onCancel, onCom
   </>;
 }
 
-function FirstPeriodGoalPrompt({ context, onSave, disabled }) {
+function FirstPeriodGoalPrompt({ formRef, resume, context, onSave, disabled }) {
   const [completed,setCompleted]=useState("");
   const state=context?.state;
   if (completed) return <p role="status" style={{ ...PERIOD_GOAL_BOX, color:"#5b21b6", fontSize:13 }}>{completed==="defer" ? "Dönem sonunda sorulacak." : "Dönem hedefleri kaydedildi."}</p>;
   if (state && (state.deferred || state.goals.length)) return null;
   return <section style={PERIOD_GOAL_BOX}>
     <h3 style={{ margin:"0 0 10px", color:"#5b21b6", fontSize:14 }}>Bu dönemin hedefi ne?</h3>
-    {state ? <PeriodGoalPlanningForm state={state} onSave={onSave} onComplete={setCompleted} disabled={disabled || !!context.loading || !!context.error} allowDefer /> : null}
+    {state ? <PeriodGoalPlanningForm formRef={formRef} resume={resume} state={state} onSave={onSave} onComplete={setCompleted} disabled={disabled || !!context.loading || !!context.error} allowDefer /> : null}
     {context?.loading || context?.error || !state ? <PeriodGoalReadStatus context={context} /> : null}
   </section>;
 }
@@ -6813,13 +6917,14 @@ function PeriodGoalsPanel({ context, onSave }) {
   </details>;
 }
 
-function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, pieceVisibility, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
-  const [tab, setTab] = useState(initialTab);
-  const [telafiSel, setTelafiSel] = useState(null);
+function DetailSheet({ formRef, resume, student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, pieceVisibility, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
+  const [tab, setTab] = useState(resume?.detailTab || initialTab);
+  const [telafiSel, setTelafiSel] = useState(()=>resume?.kind==="makeup"
+    ? student.telafi_records.find(record=>record.id===resume.targetId) : null);
   const [shiftSel, setShiftSel] = useState(null);
   const [showEkDers, setShowEkDers] = useState(false);
   const [showDuzenle, setShowDuzenle] = useState(false);
-  const [showOdemeAl, setShowOdemeAl] = useState(false);
+  const [showOdemeAl, setShowOdemeAl] = useState(resume?.kind==="card");
   const [showPaketYukle, setShowPaketYukle] = useState(false);
   const [showZam, setShowZam] = useState(false);
   const [showResumeProgram, setShowResumeProgram] = useState(false);
@@ -6940,14 +7045,15 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
         ) : null}
         <ProgressChart student={student} />
         <PieceHistoryPanel key={student.id+"|"+pieceEditScope?.actorUserId+"|"+pieceEditScope?.branchId+"|"+pieceEditScope?.generation} student={student} scope={pieceEditScope} onAdd={()=>setShowPieceAdd(true)} onEdit={onPieceEdit} visibility={pieceVisibility} />
-        <LessonGoalsPanel key={student.id} student={student} />
+        <LessonGoalsPanel key={"lesson-goals|"+student.id} student={student} />
         {periodGoalContext ? <PeriodGoalsPanel key={periodGoalContext.key || student.id+"|"+packageSummaryKey(periodGoalContext.info)} context={periodGoalContext} onSave={onPeriodGoalsSave} /> : null}
         {student.odemeler && student.odemeler.length > 0 ? (
           <div style={{ background:"#fafafa", border:"1px solid #e5e7eb", borderRadius:10, padding:"10px 14px", marginBottom:14 }}>
             <button type="button" aria-expanded={paymentHistoryOpen} onClick={()=>setPaymentHistoryOpen(value=>!value)} style={{ width:"100%", display:"flex", alignItems:"center", justifyContent:"space-between", gap:8, background:"transparent", border:"none", padding:0, textAlign:"left", fontFamily:"inherit", fontSize:11, fontWeight:700, color:"#888", letterSpacing:1, cursor:"pointer" }}><span>Ödeme Geçmişi</span><span aria-hidden="true">{paymentHistoryOpen ? "▲" : "▼"}</span></button>
             <div hidden={!paymentHistoryOpen} style={{ marginTop:6 }}>
-            {[...student.odemeler].map((o,i)=>({o,i})).reverse().map(({o,i}) => (
-              <PaymentHistoryItem key={i} student={student} payment={o} index={i} onPaymentEdit={(idx,changes)=>onPaymentEdit(student.id,idx,changes)} onPaymentDelete={(idx)=>onPaymentDelete(student.id,idx)} />
+            {paymentHistoryRows(student.odemeler).map(({payment,index,identity,occurrence}) => (
+              <PaymentHistoryItem key={JSON.stringify([student.branch_id,student.id,identity,occurrence===null ? null : [student.record_version,occurrence]])}
+                student={student} payment={payment} index={index} occurrence={occurrence} onPaymentEdit={onPaymentEdit} onPaymentDelete={onPaymentDelete} />
             ))}
             </div>
           </div>
@@ -7182,9 +7288,9 @@ function DetailSheet({ student, teachers, singleLessons=[], singleLessonsLoading
           </div>
         </AçılırBugünBölümü>
       </Sheet>
-      {telafiSel ? <TelafiSheet onReversal={onTelafiReversal ? (record,action)=>{setTelafiSel(null);onTelafiReversal(student,record,action);} : undefined} record={telafiSel} student={student} onClose={() => setTelafiSel(null)} onSave={(id, payload) => onTelafiDone(student.id, id, payload)} onPlanMessage={(record) => { setTelafiSel(null); onTelafiPlanMessage(student, record); }} onEvaluationMessage={(record) => { setTelafiSel(null); onTelafiEvaluationMessage(student, record); }} /> : null}
+      {telafiSel ? <TelafiSheet formRef={formRef} resume={resume?.values} detailTab={tab} onReversal={onTelafiReversal ? (record,action)=>{setTelafiSel(null);onTelafiReversal(student,record,action);} : undefined} record={telafiSel} student={student} onClose={() => setTelafiSel(null)} onSave={(id, payload) => onTelafiDone(student.id, id, payload)} onPlanMessage={(record) => { setTelafiSel(null); onTelafiPlanMessage(student, record); }} onEvaluationMessage={(record) => { setTelafiSel(null); onTelafiEvaluationMessage(student, record); }} /> : null}
       {shiftSel ? <ShiftSheet lesson={shiftSel} student={student} onClose={() => setShiftSel(null)} onShift={(lid, days) => { onShift(student.id, lid, days); setShiftSel(null); }} onMoveOne={(lid, date, time) => onMoveOne(student.id, lid, date, time)} /> : null}
-      {showOdemeAl ? <OdemeAlSheet student={student} saving={paymentSavingId===student.id} onClose={() => setShowOdemeAl(false)} onÖdemeAl={onÖdemeAl} /> : null}
+      {showOdemeAl ? <OdemeAlSheet formRef={formRef} resume={resume} detailTab={tab} student={student} saving={paymentSavingId===student.id} onClose={() => setShowOdemeAl(false)} onÖdemeAl={onÖdemeAl} /> : null}
       {showPaketYukle ? <ÖdemeSheet student={student} onClose={() => setShowPaketYukle(false)} onÖdemeAl={async(sid, date, count, periodCount) => { const saved=await onRecharge(sid,date,count,periodCount); if(saved) {setShowPaketYukle(false);onClose();} return saved; }} onMesajGonder={onMesaj} /> : null}
       {showZam ? <ZamSheet student={student} onClose={() => setShowZam(false)} onSave={onZamYap} /> : null}
       {showResumeProgram ? <ResumeProgramSheet student={student} error={resumeErrorStudentId === student.id ? "Programı devam ettirme kaydı doğrulanamadı. Mesaj açılmadı." : ""} onClose={() => setShowResumeProgram(false)} onResume={async(startDate) => {
@@ -8501,8 +8607,10 @@ function ÖdemeSheet({ student, onClose, onÖdemeAl, onMesajGonder }) {
   );
 }
 
-function OdemeAlSheet({ student, onClose, onÖdemeAl, saving=false }) {
-  const [date, setDate] = useState(turkeyDateKey());
+function OdemeAlSheet({ formRef, resume, detailTab, student, onClose, onÖdemeAl, saving=false }) {
+  const [date, setDate] = useState(()=>resume?.date ?? turkeyDateKey());
+  const [initialPayment] = useState(()=>({ version:student.record_version, expectedKey:resume?.target?.key ?? null }));
+  useMfaForm(formRef, ()=>({ kind:"card", student, detailTab, date, version:initialPayment.version }));
   const packageInfo = currentPaymentDueInfo(student) || nextPayablePackageInfo(student);
   const ekDersler = unpaidEkDersler(student);
   const ekToplam = ekDersler.reduce((sum,e)=>sum+(e.fee||ekDersFee(student)),0);
@@ -8526,7 +8634,7 @@ function OdemeAlSheet({ student, onClose, onÖdemeAl, saving=false }) {
       <label style={LBL}>Ödeme Tarihi</label>
       <DatePickerField dateLabel="Ödeme Tarihi" style={INP} type="date" value={date} disabled={saving} onChange={e=>setDate(e.target.value)} />
       <div style={{ marginTop:16 }}>
-        {toplam > 0 ? <Btn bg="#10b981" disabled={saving} onClick={async() => { if(await onÖdemeAl(student.id, date)) onClose(); }}>{saving ? "Kaydediliyor…" : "Ödemeyi Kaydet"}</Btn> : <p style={{ margin:"0 0 12px", fontSize:13, color:"#999", fontWeight:700, textAlign:"center" }}>Kaydedilecek ödeme yok</p>}
+        {toplam > 0 ? <Btn bg="#10b981" disabled={saving} onClick={async() => { if(await onÖdemeAl(student.id, date, initialPayment.expectedKey)) onClose(); }}>{saving ? "Kaydediliyor…" : "Ödemeyi Kaydet"}</Btn> : <p style={{ margin:"0 0 12px", fontSize:13, color:"#999", fontWeight:700, textAlign:"center" }}>Kaydedilecek ödeme yok</p>}
         <Btn bg="#111" outline disabled={saving} onClick={onClose}>İptal</Btn>
       </div>
     </Sheet>
@@ -10807,7 +10915,7 @@ function BekleyenTelafiler({ students, onStudentClick }) {
   );
 }
 
-function BugünÖdemeleri({ students, onÖdemeAl, paymentSavingId="", onMesaj, onStudentClick, onPaymentNoticeConfirmed, paymentNoticeScopeKey="" }) {
+function BugünÖdemeleri({ formRef, resume, students, onÖdemeAl, paymentSavingId="", onMesaj, onStudentClick, onPaymentNoticeConfirmed, paymentNoticeScopeKey="" }) {
   const [odemeModal, setÖdemeModal] = useState(null);
   const [odemeDate, setÖdemeDate] = useState(turkeyDateKey());
   const [mesajModal, setMesajModal] = useState(null);
@@ -10822,6 +10930,15 @@ function BugünÖdemeleri({ students, onÖdemeAl, paymentSavingId="", onMesaj, o
   const modalRow = odemeModal ? rows.find(row => row.key === odemeModal.key) : null;
   const modalValid = !!modalRow && firstKeys.get(modalRow.student.id) === modalRow.key;
   const busy = !!paymentSavingId;
+  useMfaForm(formRef, modalValid ? ()=>({
+    kind:"notice", student:modalRow.student, date:odemeDate, version:odemeModal.version, notice:odemeModal,
+  }) : null);
+  useLayoutEffect(()=>{
+    if (resume?.kind==="notice") {
+      setÖdemeDate(resume.date);
+      setÖdemeModal(resume.notice);
+    }
+  },[resume]);
   const sendMessage = async (row, kind) => {
     const text = paymentNoticeMessage(row.student, row.info, kind);
     const phone = calendarAvailabilityPhone(row.student.phone);
@@ -10836,7 +10953,7 @@ function BugünÖdemeleri({ students, onÖdemeAl, paymentSavingId="", onMesaj, o
   const openPayment = row => {
     if (busy || firstKeys.get(row.student.id) !== row.key) return;
     setÖdemeDate(turkeyDateKey());
-    setÖdemeModal({ studentId:row.student.id, key:row.key, name:row.student.name,
+    setÖdemeModal({ studentId:row.student.id, version:row.student.record_version, key:row.key, name:row.student.name,
       period:paymentNoticePeriodLabel(row.info), count:row.info.packageSize });
   };
   const paymentButton = (row, style) => {
@@ -13345,6 +13462,10 @@ export default function App() {
   const [rememberDevice, setRememberDevice] = useState(true);
   const [keepSession, setKeepSession] = useState(() => SUPABASE_AUTH_STORAGE?.persistent === true);
   const authorizedAuthSessionRef = useRef("");
+  const verificationRef = useRef(null);
+  const mfaFormRef = useRef(null);
+  const pausedFormRef = useRef(null);
+  const [resumedForm, setResumedForm] = useState(null);
   const [showSecurityMenu, setShowSecurityMenu] = useState(false);
   const [authError, setAuthError] = useState(() => {
     const params = authHashParams();
@@ -13413,6 +13534,7 @@ export default function App() {
   const singleLessonMoveActorRef = useRef("");
   singleLessonMoveActorRef.current = authSession?.user?.id || "";
   const [paymentSavingId, setPaymentSavingId] = useState("");
+  const paymentHistoryWritingRef = useRef(false);
   const [browserOnline, setBrowserOnline] = useState(() => typeof navigator === "undefined" ? true : navigator.onLine);
   const [connectionRevalidationRequired, setConnectionRevalidationRequired] = useState(false);
   const singleLessonBusyIdsRef = useRef({});
@@ -13477,6 +13599,10 @@ export default function App() {
   const [accessContextError, setAccessContextError] = useState("");
   const [activeOrganization, setActiveOrganization] = useState(null);
   const [currentBranch, setCurrentBranch] = useState(null);
+  const saveAuthRef = useRef(null);
+  useLayoutEffect(() => {
+    saveAuthRef.current = { session:authSession, branchId:currentBranch?.id, epoch:SUPABASE_AUTH_STORAGE?.epoch };
+  },[authSession,currentBranch?.id]);
   periodLoadContextRef.current = {actorUserId:authSession?.user?.id,branchId:currentBranch?.id};
   useEffect(()=>{
     const issue = readPeriodLoadIssue(authSession?.user?.id);
@@ -13685,6 +13811,9 @@ export default function App() {
   const [odemeSt, setÖdemeSt] = useState(null);
   const [odemeKaydetModal, setÖdemeKaydetModal] = useState(null);
   const [odemeKaydetDate, setÖdemeKaydetDate] = useState(turkeyDateKey());
+  useMfaForm(mfaFormRef, odemeKaydetModal ? ()=>({
+    kind:"quick", student:odemeKaydetModal, date:odemeKaydetDate, version:odemeKaydetModal.record_version,
+  }) : null);
   const [search, setSearch] = useState("");
   const [failedOps, setFailedOps] = useState(() => readFailedOps());
   const [retryingOps, setRetryingOps] = useState({});
@@ -13796,7 +13925,10 @@ export default function App() {
         return;
       }
       setAuthSession(session || null);
+      const previousIdentity = authorizedAuthSessionRef.current || verificationRef.current?.identity;
       if (event === "PASSWORD_RECOVERY") {
+        cancelVerificationPreparation();
+        pausedFormRef.current = null;
         sessionStorage.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, "ok");
         SUPABASE_AUTH_STORAGE?.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, "ok");
         sessionStorage.removeItem(CRM_AUTH_KEY);
@@ -13805,7 +13937,7 @@ export default function App() {
         setGiris(false);
         setAuthError("");
         setAuthReady(true);
-      } else if (session && authorizedAuthSessionRef.current && authorizedAuthSessionRef.current !== authSessionIdentity(session)) {
+      } else if (session && previousIdentity && previousIdentity !== authSessionIdentity(session)) {
         resetSignedOutView();
         // Never call SDK async methods inside its locked event callback.
         setTimeout(restore, 0);
@@ -13813,6 +13945,7 @@ export default function App() {
     });
     return () => {
       active = false;
+      cancelVerificationPreparation();
       data.subscription.unsubscribe();
       window.removeEventListener("storage", syncLogout);
       window.removeEventListener("pageshow", syncLogout);
@@ -13845,40 +13978,70 @@ export default function App() {
     return true;
   };
 
-  const routeStaffMfa = async session => {
+  const cancelVerificationPreparation = () => {
+    clearTimeout(verificationRef.current?.timer);
+    verificationRef.current = null;
+  };
+
+  const offerVerificationRetry = attempt => {
+    if (!attempt || verificationRef.current !== attempt || attempt.retry) return;
+    cancelVerificationPreparation();
+    verificationRef.current = { identity:attempt.identity, epoch:attempt.epoch, retry:true };
+    setAuthMode("mfa-retry");
+  };
+
+  const routeStaffMfa = async (session, attempt = null) => {
     const epoch = SUPABASE_AUTH_STORAGE?.epoch;
-    if (SUPABASE_AUTH_STORAGE && !SUPABASE_AUTH_STORAGE.matches(session, epoch)) return false;
+    const requireCode = !!attempt;
+    const current = () => attempt
+      ? verificationRef.current === attempt && verificationSession(attempt.identity, attempt.epoch)
+      : (!SUPABASE_AUTH_STORAGE || SUPABASE_AUTH_STORAGE.matches(session, epoch)) && session;
+    if (!current()) return false;
     const profile = await activeStaffProfile(session?.user?.id);
-    if (SUPABASE_AUTH_STORAGE && !SUPABASE_AUTH_STORAGE.matches(session, epoch)) return false;
+    const checkedSession = current();
+    if (!checkedSession) return false;
     if (!profile) {
+      const inactive = "Bu hesabın aktif CRM yönetici veya öğretmen yetkisi yok.";
+      if (attempt) {
+        pausedFormRef.current = null;
+        setAuthNotice("");
+        // SIGNED_OUT may clear the attempt before signOut resolves.
+        setAuthError(inactive);
+      }
       await supabase.auth.signOut();
+      if (attempt && verificationRef.current !== attempt) return false;
+      if (attempt) resetSignedOutView();
       setAuthSession(null);
       setGiris(false);
-      setAuthError("Bu hesabın aktif CRM yönetici veya öğretmen yetkisi yok.");
+      setAuthError(inactive);
       return false;
     }
-    setAuthSession(session);
+    setAuthSession(checkedSession);
     setGiris(false);
     const { data:assurance, error:assuranceError } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (attempt && !current()) return false;
     if (assuranceError) {
+      if (attempt) return offerVerificationRetry(attempt);
       setAuthError(authErrorMessage(assuranceError));
       return false;
     }
-    if (assurance?.currentLevel === "aal2") return authorizeStaffSession(session);
+    if (assurance?.currentLevel === "aal2" && !requireCode) return authorizeStaffSession(session);
 
     const { data:factors, error:factorsError } = await supabase.auth.mfa.listFactors();
-    if (SUPABASE_AUTH_STORAGE && !SUPABASE_AUTH_STORAGE.matches(session, epoch)) return false;
+    if (!current()) return false;
     if (factorsError) {
+      if (attempt) return offerVerificationRetry(attempt);
       setAuthError(authErrorMessage(factorsError));
       return false;
     }
     const verifiedTotp = (factors?.totp || []).find(factor => factor.status === "verified") || factors?.totp?.[0];
-    const trustedResult = verifiedTotp?.id
+    const trustedResult = verifiedTotp?.id && !requireCode
       ? await trustedDeviceRequest(session, "check")
       : { trusted:false, unavailable:false };
-    if (SUPABASE_AUTH_STORAGE && !SUPABASE_AUTH_STORAGE.matches(session, epoch)) return false;
+    if (!current()) return false;
     if (trustedResult.trusted) return authorizeStaffSession(session, true);
 
+    if (attempt) cancelVerificationPreparation();
     setMfaCode("");
     setMfaEnrollment(null);
     setRememberDevice(true);
@@ -13896,6 +14059,81 @@ export default function App() {
     return false;
   };
 
+  // Only an interruption of an already authorized session may create a draft.
+  const pauseOpenForm = session => {
+    const identity = authSessionIdentity(session);
+    const open = mfaFormRef.current?.();
+    if (!open || !identity || identity !== authorizedAuthSessionRef.current) return;
+    const { student, ...form } = open;
+    if (!student?.id || !activeOrganization?.id || !currentBranch?.id || student.branch_id !== currentBranch.id) return;
+    const issue = form.kind === "lesson" ? normalLessonEvaluationIssueRef.current
+      : form.kind === "makeup" ? normalLessonMakeupCompletionIssueRef.current : packagePaymentIssueRef.current;
+    if (issue && (issue.studentId !== student.id || issue.branchId !== student.branch_id
+      || (form.targetId && form.targetId !== (issue.lessonId || issue.makeupRecordId)))) return;
+    pausedFormRef.current = {
+      ...form, identity, epoch:SUPABASE_AUTH_STORAGE?.epoch, studentId:student.id,
+      organizationId:activeOrganization.id, branchId:student.branch_id,
+      role:activeOrganization.role, profile:accessContext?.profileRole, tab:mainTab,
+      target:form.targetId ? null : paymentDraftTarget(student),
+      returnTo:actionModal?.returnTo, operationId:issue?.operationId,
+    };
+  };
+
+  // The timer invalidates this attempt only. A retry never replays the save.
+  const prepareVerification = (session, identity, epoch) => {
+    const attempt = { identity, epoch };
+    verificationRef.current = attempt;
+    setAuthError("");
+    setAuthMode("mfa-preparing");
+    attempt.timer = setTimeout(() => offerVerificationRetry(attempt), 10000);
+    void routeStaffMfa(session, attempt).catch(() => offerVerificationRetry(attempt));
+  };
+
+  const retryVerification = () => {
+    const pending = verificationRef.current;
+    if (authBusy || !pending?.retry) return;
+    const session = verificationSession(pending.identity, pending.epoch);
+    if (!session) {
+      setAuthError("Oturum doğrulanamadı. Güvenli çıkış yapıp yeniden giriş yapın.");
+      return;
+    }
+    prepareVerification(session, pending.identity, pending.epoch);
+  };
+
+  const requireFreshStaffVerification = async session => {
+    const epoch = SUPABASE_AUTH_STORAGE?.epoch;
+    const identity = authSessionIdentity(session);
+    const latest = verificationSession(identity, epoch);
+    if (!latest || identity !== authorizedAuthSessionRef.current) return;
+    // A missing or malformed draft must never prevent the authentication lock.
+    try { pauseOpenForm(session); } catch { pausedFormRef.current = null; }
+    authorizedAuthSessionRef.current = "";
+    sessionStorage.removeItem(CRM_AUTH_KEY);
+    sessionStorage.removeItem(CRM_AUTH_METHOD_KEY);
+    setGiris(false);
+    setAuthNotice("CRM'e devam etmek için doğrulama kodunu yeniden girin.");
+    prepareVerification(latest, identity, epoch);
+  };
+
+  const verifyRejectedSave = async (issue, clearIssue) => {
+    const live = saveAuthRef.current;
+    const identity = authSessionIdentity(authSession);
+    if (!identity || identity !== authSessionIdentity(live?.session)
+      || !verificationSession(identity,live.epoch)) return;
+
+    // A simultaneous access check may already have paused this exact operation.
+    const draft = pausedFormRef.current;
+    if (draft?.operationId === issue.operationId && draft.identity === identity && draft.epoch === live.epoch) {
+      if (clearIssue(issue.operationId)) draft.notApplied = true;
+      return;
+    }
+    if (authorizedAuthSessionRef.current !== identity || live.branchId !== issue.branchId) return;
+    // Capture the form only after clearing this rejection. If clearing fails,
+    // the existing pending-operation checks still take precedence on return.
+    clearIssue(issue.operationId);
+    await requireFreshStaffVerification(live.session);
+  };
+
   const handleSupabaseLogin = async () => {
     if (authBusy) return;
     if (!authEmail.trim() || !authPassword) {
@@ -13906,6 +14144,7 @@ export default function App() {
     setAuthError("");
     setAuthNotice("");
     try {
+      pausedFormRef.current = null;
       SUPABASE_AUTH_STORAGE?.prepareLogin(keepSession);
       const { data, error } = await supabase.auth.signInWithPassword({
         email:authEmail.trim(),
@@ -14032,7 +14271,13 @@ export default function App() {
         const trustResult = await trustedDeviceRequest(sessionData.session, "issue");
         if (!trustResult.trusted) deviceNotice = "Giriş doğrulandı fakat bu tarayıcı güvenilen cihaz olarak kaydedilemedi.";
       }
-      await authorizeStaffSession(sessionData.session);
+      const paused = pausedFormRef.current;
+      if (paused && paused.identity === authSessionIdentity(sessionData.session) && paused.epoch === SUPABASE_AUTH_STORAGE?.epoch) {
+        paused.verified = true;
+      } else {
+        pausedFormRef.current = null;
+      }
+      if (!await authorizeStaffSession(sessionData.session)) pausedFormRef.current = null;
       if (deviceNotice) pop(deviceNotice, 6000);
       setMfaCode("");
       setMfaEnrollment(null);
@@ -14047,6 +14292,7 @@ export default function App() {
 
   const handleSecureLogout = async (forgetDevice = false) => {
     if (authBusy) return;
+    offerVerificationRetry(verificationRef.current);
     setAuthBusy(true);
     setAuthError("");
     try {
@@ -14086,6 +14332,9 @@ export default function App() {
   };
 
   const resetSignedOutView = () => {
+    cancelVerificationPreparation();
+    pausedFormRef.current = null;
+    setResumedForm(null);
     authorizedAuthSessionRef.current = "";
     sessionStorage.removeItem(CRM_AUTH_KEY);
     sessionStorage.removeItem(CRM_AUTH_METHOD_KEY);
@@ -14504,12 +14753,15 @@ export default function App() {
     return true;
   };
 
-  const clearPackagePaymentIssue = operationId => {
+  const clearPackagePaymentIssue = (operationId, matchStored = false) => {
     const current = packagePaymentIssueRef.current;
-    if (operationId && current?.operationId !== operationId) return;
-    writePackagePaymentIssue(null);
+    if (operationId && current?.operationId !== operationId) return false;
+    if (matchStored && readPackagePaymentIssue()?.operationId !== operationId) return false;
+    const cleared = writePackagePaymentIssue(null);
+    if (matchStored && !cleared) return false;
     packagePaymentIssueRef.current = null;
     setPackagePaymentIssue(null);
+    return cleared;
   };
 
   const persistNormalLessonEvaluationIssue = issue => {
@@ -15113,6 +15365,10 @@ export default function App() {
     try {
       const result = await timedSingleLessonRequest(() => supabase.rpc("get_my_access_context"));
       if (sequence !== accessContextLoadSequenceRef.current) return { ok:false, superseded:true };
+      if (result.error?.message === "CRM_MFA_REQUIRED") {
+        await requireFreshStaffVerification(authSession);
+        return { ok:false, error:result.error };
+      }
       if (result.error || !result.data || !Array.isArray(result.data.organizations)) {
         const error = result.error || new Error("ACCESS_CONTEXT_INVALID");
         setAccessContext(null);
@@ -15145,7 +15401,12 @@ export default function App() {
       const preservedOption = options.preserveSelection && currentBranch?.id
         ? selectable.find(option=>option.branchId===currentBranch.id)
         : null;
-      const selectedOption = pendingOption || preservedOption || (selectable.length === 1 ? selectable[0] : null);
+      const paused = pausedFormRef.current;
+      const resumeOption = paused?.verified && paused.identity === authSessionIdentity(authSession)
+        ? selectable.find(option=>option.branchId===paused.branchId && option.organizationId===paused.organizationId)
+        : null;
+      if (paused && !resumeOption) pausedFormRef.current = null;
+      const selectedOption = pendingOption || preservedOption || resumeOption || (selectable.length === 1 ? selectable[0] : null);
       if (selectedOption && options.applySelection !== false) {
         selectBranchContext(selectedOption,{ initial:true });
       } else if (!selectedOption) {
@@ -16296,6 +16557,7 @@ export default function App() {
   ));
 
   const revalidateCurrentAccessFromEffect = useEffectEvent(() => revalidateCurrentAccess());
+  const requireFreshFromEffect = useEffectEvent(() => requireFreshStaffVerification(authSession));
 
   const openStaffInvite = () => {
     const blockingIssue = (staffInvitationIssue && (!staffInvitationIssue.actorUserId || staffInvitationIssue.actorUserId === authSession?.user?.id))
@@ -16425,7 +16687,9 @@ export default function App() {
         const result = await revalidateCurrentAccessFromEffect();
         if (cancelled) return;
         const message = String(result?.error?.message || result?.error || "");
-        if (!result.ok && message.includes("ACCESS_CONTEXT_ACTIVE_STAFF_REQUIRED")) {
+        if (!result.ok && message === "CRM_MFA_REQUIRED") {
+          await requireFreshFromEffect();
+        } else if (!result.ok && message.includes("ACCESS_CONTEXT_ACTIVE_STAFF_REQUIRED")) {
           sessionStorage.removeItem(CRM_AUTH_KEY);
           sessionStorage.removeItem(CRM_AUTH_METHOD_KEY);
           sessionStorage.removeItem(CRM_PASSWORD_SETUP_PENDING_KEY);
@@ -17553,6 +17817,10 @@ export default function App() {
         p_invalidated_package_key:intent.invalidatedPackageKey || null,
         p_operation_id:operationId,
       }).single()));
+      if (saveNeedsVerification(result)) {
+        await verifyRejectedSave(issue, clearNormalLessonEvaluationIssue);
+        return false;
+      }
       if (!result.error && result.data?.operation_state === "applied") {
         const savedStudent = result.data.student_record;
         const evaluatedLesson = (savedStudent?.schedule || []).find(lesson=>lesson.id === lid);
@@ -18327,6 +18595,10 @@ export default function App() {
         p_correction_reason:intent.correctionReason,
         p_operation_id:operationId,
       }).single()));
+      if (intent.actionKind === "attended" && saveNeedsVerification(result)) {
+        await verifyRejectedSave(issue, clearNormalLessonMakeupCompletionIssue);
+        return false;
+      }
       if (!result.error && result.data?.operation_state === "applied") {
         const savedStudent = result.data.student_record;
         const completedRecord = (savedStudent?.telafi_records || []).find(record=>String(record?.id || "") === tid);
@@ -19485,6 +19757,10 @@ export default function App() {
         p_operation_id:operationId,
       }).single());
 
+      if (saveNeedsVerification(result)) {
+        await verifyRejectedSave(operation, id=>clearPackagePaymentIssue(id,true));
+        return false;
+      }
       if (!result.error && result.data?.student_record?.id) {
         const savedStudent = result.data.student_record;
         const savedPayment = (savedStudent.odemeler||[]).find(payment=>payment.operationId===operationId);
@@ -19568,11 +19844,39 @@ export default function App() {
     }
   };
 
-  const handleÖdemeDuzenle = async (sid, index, changes) => {
-    const updated = students.map(s => {
-      if (s.id!==sid) return s;
-      const original = (s.odemeler||[])[index];
-      if (!original) return s;
+  const savePaymentHistoryChange = async (target, buildStudent, successMessage) => {
+    if (paymentHistoryWritingRef.current) {
+      pop("Önce devam eden ödeme işleminin tamamlanmasını bekleyin.",5000);
+      return false;
+    }
+    const student = students.find(s=>s.id===target.studentId && s.branch_id===target.branchId);
+    if (!student || !target.branchId || target.branchId!==currentBranch?.id
+      || !Number.isInteger(target.recordVersion) || target.recordVersion<0 || student.record_version!==target.recordVersion) {
+      pop("Öğrenci kaydı değişti. Ödeme geçmişini yeniden açıp kontrol edin.",7000);
+      return false;
+    }
+    const row = paymentHistoryRows(student.odemeler || []).find(item=>
+      item.identity===target.identity && item.occurrence===target.occurrence);
+    if (!row || !paymentHistoryTargetMatches(student,row.payment,target)) {
+      pop("Seçilen ödeme doğrulanamadı. İşlem yapılmadı. Ödeme geçmişini kontrol edin.",7000);
+      return false;
+    }
+    paymentHistoryWritingRef.current = true;
+    try {
+      // saveStudent checks this same branch and record version, then applies the confirmed row.
+      await saveStudent(buildStudent(student,row));
+      pop(successMessage);
+      return true;
+    } catch {
+      pop("Ödeme işlemi doğrulanamadı. Tekrar denemeden önce kayıtları yenileyip kontrol edin.",8000);
+      return false;
+    } finally {
+      paymentHistoryWritingRef.current = false;
+    }
+  };
+
+  const handleÖdemeDuzenle = (target, changes) =>
+    savePaymentHistoryChange(target, (s, { payment:original, index }) => {
       let packageStart = changes.packageStart || null;
       let packageEnd = changes.packageEnd || null;
       if (packageStart && !packageEnd) packageEnd = packageStart;
@@ -19606,28 +19910,18 @@ export default function App() {
       };
       return {
         ...s,
-        odemeler: (s.odemeler||[]).map((o,i)=>i===index ? nextPayment : o),
+        odemeler: s.odemeler.map((o,i)=>i===index ? nextPayment : o),
         ek_dersler: (s.ek_dersler||[]).map(e => original?.ekDersIds?.includes(extraLessonPaymentRef(e)) ? {...e, paidAt:nextPayment.tarih||e.paidAt} : e),
       };
-    });
-    setStudents(updated);
-    await saveStudent(updated.find(s=>s.id===sid));
-    pop("Ödeme kaydı düzeltildi");
-  };
+    }, "Ödeme kaydı düzeltildi");
 
-  const handleÖdemeSil = async (sid, index) => {
-    const updated = students.map(s => s.id!==sid ? s : {
+  const handleÖdemeSil = target =>
+    savePaymentHistoryChange(target, (s, { payment:deleted, index }) => ({
       ...s,
-      odemeler: (s.odemeler||[]).filter((_,i)=>i!==index),
-      ek_dersler: (s.ek_dersler||[]).map(e => {
-        const deleted = (s.odemeler||[])[index];
-        return deleted?.ekDersIds?.includes(extraLessonPaymentRef(e)) ? {...e, odendi:false, paidAt:null} : e;
-      })
-    });
-    setStudents(updated);
-    await saveStudent(updated.find(s=>s.id===sid));
-    pop("Ödeme kaydı silindi");
-  };
+      odemeler: s.odemeler.filter((_,i)=>i!==index),
+      ek_dersler: (s.ek_dersler||[]).map(e =>
+        deleted?.ekDersIds?.includes(extraLessonPaymentRef(e)) ? {...e, odendi:false, paidAt:null} : e),
+    }), "Ödeme kaydı silindi");
 
   const openPeriodCorrection = async(sid,key) => {
     const scope={...periodCorrectionScopeRef.current};
@@ -20724,6 +21018,64 @@ export default function App() {
   if (singleLessonLoadBlocked && !protectedDataIssueLabels.includes("Tek Ders kayıtları")) protectedDataIssueLabels.push("Tek Ders kayıtları");
   const operationalDataReady = !!activeOrganization?.id && !!currentBranch?.id && browserOnline && !connectionRevalidationRequired && loadedSources.students && loadedSources.teachers && loadedSources.expenses && !singleLessonLoadBlocked;
 
+  // Let the normal authentication, branch selection and data refresh finish first.
+  // Never submit a restored form or bypass an unresolved operation warning.
+  useEffect(() => {
+    const draft = pausedFormRef.current;
+    if (!draft?.verified || !giris || accessContextLoading || loading) return;
+    if (accessContextError || !browserOnline || draft.identity !== authSessionIdentity(authSession)
+      || draft.epoch !== SUPABASE_AUTH_STORAGE?.epoch || draft.identity !== authorizedAuthSessionRef.current) {
+      pausedFormRef.current = null;
+      return;
+    }
+    if (!operationalDataReady || !accessContext) return;
+    const issue = draft.kind === "lesson" ? normalLessonEvaluationIssue
+      : draft.kind === "makeup" ? normalLessonMakeupCompletionIssue : packagePaymentIssue;
+    if (draft.branchId !== currentBranch.id || draft.organizationId !== activeOrganization.id
+      || draft.role !== activeOrganization.role || draft.profile !== accessContext.profileRole
+      || draft.tab !== mainTab || mfaFormRef.current || detailSt || actionModal) {
+      pausedFormRef.current = null;
+      return;
+    }
+    if (issue && draft.operationId && draft.operationId === issue.operationId) {
+      draft.notApplied = issue.state === "not_applied";
+      return;
+    }
+    pausedFormRef.current = null;
+    if (issue || (draft.operationId && !draft.notApplied)) return;
+    const matches = students.filter(row=>row.id===draft.studentId && row.branch_id===draft.branchId);
+    const student = matches.length===1 ? matches[0] : null;
+    const changed = () => pop("Kayıt değişti veya doğrulanamadı. Taslak açılmadı. Lütfen güncel kaydı kontrol edin.",8000);
+    if (!student || isStudentDeleted(student) || !Number.isSafeInteger(draft.version)
+      || student.record_version !== draft.version) return changed();
+    if (draft.targetId) {
+      const records = draft.kind==="lesson" ? student.schedule : student.telafi_records;
+      if (!Array.isArray(records) || records.filter(row=>row.id===draft.targetId).length!==1) return changed();
+      if (draft.kind==="lesson") {
+        setActionModal({ student, lessonId:draft.targetId, returnTo:draft.returnTo, resume:draft.values });
+        return;
+      }
+      if (!draft.detailTab) {
+        setActionModal({ student, kind:"telafi", makeupRecordId:draft.targetId, resume:draft.values });
+        return;
+      }
+    } else {
+      const target = paymentDraftTarget(student);
+      if (!target || target.key!==draft.target?.key || target.charges!==draft.target.charges
+        || (draft.notice && draft.notice.key!==target.key)) return changed();
+      if (draft.kind==="quick") {
+        setÖdemeKaydetDate(draft.date);
+        setÖdemeKaydetModal({ ...student, resumeKey:target.key });
+        return;
+      }
+    }
+    setResumedForm(draft);
+    if (draft.kind!=="notice") setDetailSt(student);
+  },[giris,authSession,accessContext,accessContextLoading,accessContextError,browserOnline,loading,operationalDataReady,
+    activeOrganization,currentBranch,students,mainTab,detailSt,actionModal,normalLessonEvaluationIssue,
+    normalLessonMakeupCompletionIssue,packagePaymentIssue]);
+  useEffect(()=>{ if (resumedForm) setResumedForm(null); },[resumedForm]);
+
   if (!giris) {
     return (
       <>
@@ -20740,6 +21092,21 @@ export default function App() {
             <>
               <h2>Giriş doğrulanıyor</h2>
               <p>Güvenli oturum kontrol ediliyor...</p>
+            </>
+          ) : authMode === "mfa-preparing" || authMode === "mfa-retry" ? (
+            <>
+              {authMode === "mfa-preparing" || authBusy ? (
+                <p role="status">{authBusy ? "Güvenli çıkış yapılıyor…" : "Doğrulama hazırlanıyor, lütfen bekleyin…"}</p>
+              ) : (
+                <>
+                  <p role="alert">Doğrulama hazırlanamadı. Bağlantınızı kontrol edip tekrar deneyin.</p>
+                  <button type="button" onClick={retryVerification}>Tekrar Dene</button>
+                </>
+              )}
+              {authError && <p role="alert">{authError}</p>}
+              <button type="button" disabled={authBusy} onClick={()=>handleSecureLogout(false)} style={{background:"transparent",color:"#756f7a",border:"1px solid #ded9d3",marginTop:10}}>
+                Güvenli çıkış yap
+              </button>
             </>
           ) : authMode === "set-password" ? (
             <>
@@ -21429,7 +21796,7 @@ export default function App() {
                 })}
               </AçılırBugünBölümü>
             ) : null}
-            <BugünÖdemeleri students={operationalStudents} onPaymentNoticeConfirmed={handlePaymentDayReminder} paymentNoticeScopeKey={paymentReminderScopeKey} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onMesaj={(s)=>setMesajSt(s)} onStudentClick={setDetailSt} />
+            <BugünÖdemeleri formRef={mfaFormRef} resume={resumedForm} students={operationalStudents} onPaymentNoticeConfirmed={handlePaymentDayReminder} paymentNoticeScopeKey={paymentReminderScopeKey} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onMesaj={(s)=>setMesajSt(s)} onStudentClick={setDetailSt} />
             {pendingGoogleReviews.length===0 && pendingPeriodEvaluations.length===0 && overdueSinglePayments.length===0 && pendingSingleResults.length===0 && pendingMonthlyReports.length===0 && pendingWeeklyReports.length===0 && !weeklyVisibleState.error && operationalStudents.filter(s=>{ if (s.frozen) return false; const l=s.schedule.find(x=>x.status==="upcoming"); return l&&isToday(l.date); }).length===0 && todayExtraLessons(operationalStudents).length===0 && todayLessonCreditRows(lessonCreditLessons,students,singleLessonResultClock).length===0 && !singleLessons.some(lesson=>!lesson.deleted_at && lesson.lesson_status==="planned" && isToday(lesson.starts_at)) && !operationalStudents.some(s=>isÖdemeBekleyen(s)) && !operationalStudents.some(s=>!isStudentLeft(s)&&(s.telafi_records||[]).some(record=>isCurrentTelafi(record) && !makeupHasActivePlan(record))) && !operationalStudents.some(s=>!s.frozen&&!isStudentLeft(s)&&(s.telafi_records||[]).some(isTodayPlannedTelafi)) ? (
               <div style={{ textAlign:"center", padding:"48px 20px" }}>
                 <p style={{ fontSize:36 }}>☀️</p>
@@ -21608,11 +21975,11 @@ export default function App() {
         const student = students.find(s=>s.id===actionModal.student.id);
         const records = (student?.telafi_records || []).filter(record=>record.id===actionModal.makeupRecordId);
         if (!student || records.length !== 1) return <Sheet title="Telafi Dersi" onClose={()=>setActionModal(null)}><p>Telafi kaydı güncellendi. Lütfen pencereyi kapatıp dersi yeniden açın.</p></Sheet>;
-        return <TelafiSheet key={student.id+"|"+records[0].id} student={student} record={records[0]} onClose={()=>setActionModal(null)} onSave={(id,payload)=>handleTelafiDone(student.id,id,payload)} onPlanMessage={record=>{ setActionModal(null); setTelafiPlanMessagePrompt({student,record}); }} onEvaluationMessage={record=>{ setActionModal(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} />;
+        return <TelafiSheet formRef={mfaFormRef} resume={actionModal.resume} key={student.id+"|"+records[0].id} student={student} record={records[0]} onClose={()=>setActionModal(null)} onSave={(id,payload)=>handleTelafiDone(student.id,id,payload)} onPlanMessage={record=>{ setActionModal(null); setTelafiPlanMessagePrompt({student,record}); }} onEvaluationMessage={record=>{ setActionModal(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} />;
       })() : null}
-      {actionModal && actionModal.kind !== "telafi" ? <ActionSheet student={actionPeriodStudent} periodGoalPrompt={!!actionPeriodInfo} periodGoalContext={actionGoalContext} onPeriodGoalsSave={actionGoalContext?.save} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
+      {actionModal && actionModal.kind !== "telafi" ? <ActionSheet formRef={mfaFormRef} resume={actionModal.resume} student={actionPeriodStudent} periodGoalPrompt={!!actionPeriodInfo} periodGoalContext={actionGoalContext} onPeriodGoalsSave={actionGoalContext?.save} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
       {telafiMessagePrompt ? <TelafiHakkiMesajSheet student={telafiMessagePrompt.student} record={telafiMessagePrompt.record} onClose={()=>setTelafiMessagePrompt(null)} onSent={async(result)=>{ setTelafiMessagePrompt(null); pop(result === "copied" ? "Telafi hakkı mesajı kopyalandı" : "Telafi hakkı mesajı WhatsApp'ta hazırlandı"); }} /> : null}
-      {detailSt ? <DetailSheet student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} pieceVisibility={pieceVisibility} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
+      {detailSt ? <DetailSheet formRef={mfaFormRef} resume={resumedForm} student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} pieceVisibility={pieceVisibility} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
       {lessonCredits.sheet ? <StudentLessonCreditSheet
         key={[lessonCredits.sheet.scopeKey,lessonCredits.sheet.kind,lessonCredits.sheet.student.id,lessonCredits.sheet.grant?.id,lessonCredits.sheet.lesson?.id].join("|")}
         sheet={lessonCredits.sheet} teachers={teachers} model={lessonCredits.model} onClose={lessonCredits.closeSheet} onSave={lessonCredits.save} /> : null}
@@ -21648,7 +22015,7 @@ export default function App() {
           <p style={{ fontSize:13, color:"#666", marginBottom:12 }}>Ödeme tarihi:</p>
           <DatePickerField dateLabel="Ödeme Tarihi" style={INP} type="date" value={odemeKaydetDate} disabled={paymentSavingId===odemeKaydetModal.id} onChange={e=>setÖdemeKaydetDate(e.target.value)} />
           <div style={{ marginTop:16 }}>
-            <Btn bg="#10b981" disabled={paymentSavingId===odemeKaydetModal.id} onClick={async() => { if(await handleÖdemeKaydet(odemeKaydetModal.id, odemeKaydetDate)) setÖdemeKaydetModal(null); }}>{paymentSavingId===odemeKaydetModal.id ? "Kaydediliyor…" : "Kaydet"}</Btn>
+            <Btn bg="#10b981" disabled={paymentSavingId===odemeKaydetModal.id} onClick={async() => { if(await handleÖdemeKaydet(odemeKaydetModal.id, odemeKaydetDate, odemeKaydetModal.resumeKey ?? null)) setÖdemeKaydetModal(null); }}>{paymentSavingId===odemeKaydetModal.id ? "Kaydediliyor…" : "Kaydet"}</Btn>
             <Btn bg="#111" outline disabled={paymentSavingId===odemeKaydetModal.id} onClick={() => setÖdemeKaydetModal(null)}>İptal</Btn>
           </div>
         </Sheet>
