@@ -11,9 +11,6 @@ const TRUSTED_DEVICE_DAYS = 30;
 const INITIAL_AUTH_LINK_TYPE = typeof window === "undefined"
   ? ""
   : new URLSearchParams(window.location.hash.replace(/^#/, "")).get("type") || "";
-if (typeof window !== "undefined" && ["invite", "recovery"].includes(INITIAL_AUTH_LINK_TYPE)) {
-  sessionStorage.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, "ok");
-}
 const SUPABASE_AUTH_STORAGE_KEY = `sb-${new URL(SUPABASE_URL).hostname.split(".")[0]}-auth-token`;
 const CRM_KEEP_SESSION_KEY = "sonsuz_crm_keep_session_v1";
 const CRM_AUTH_EPOCH_KEY = "sonsuz_crm_auth_epoch_v1";
@@ -39,7 +36,6 @@ function createCrmAuthStorage() {
     CRM_AUTH_STORAGE_KEYS.forEach(key => (persistent ? sessionStorage : localStorage).removeItem(key));
     const selected = persistent ? localStorage : sessionStorage;
     if (!selected.getItem(SUPABASE_AUTH_STORAGE_KEY)) selected.removeItem(CRM_PASSWORD_SETUP_PENDING_KEY);
-    if (["invite", "recovery"].includes(INITIAL_AUTH_LINK_TYPE)) selected.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, "ok");
   } catch { unavailable = true; }
   const current = () => {
     try { return !unavailable && (localStorage.getItem(CRM_AUTH_EPOCH_KEY) || "initial") === epoch; }
@@ -121,6 +117,27 @@ function verificationSession(identity, epoch) {
     return authSessionIdentity(current) === identity && SUPABASE_AUTH_STORAGE.matches(current, epoch) ? current : null;
   } catch { return null; }
 }
+// A link may be opened next to another signed-in account. Never apply a
+// malformed or mismatched callback to that account. Auth still validates the JWT.
+function preparePasswordLink() {
+  if (typeof window === "undefined") return "";
+  if (authHashParams().get("error_code") === "otp_expired") return "Bağlantının süresi dolmuş veya daha önce kullanılmış. Yeni bağlantı isteyin.";
+  if (!["invite", "recovery"].includes(INITIAL_AUTH_LINK_TYPE)) return "";
+  try {
+    const params = authHashParams();
+    const token = params.get("access_token") || "";
+    const claims = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    if (!claims.sub || !claims.session_id || !Number.isFinite(claims.exp) || !params.get("refresh_token") || claims.exp * 1000 <= Date.now()) throw new Error();
+    const previous = JSON.parse(SUPABASE_AUTH_STORAGE.getItem(SUPABASE_AUTH_STORAGE_KEY) || "null");
+    if (previous?.user?.id && previous.user.id !== claims.sub) {
+      return "Bu tarayıcıda başka bir hesap açık. İlgili hesap için ayrı bir tarayıcıda yeni bağlantı isteyin.";
+    }
+    SUPABASE_AUTH_STORAGE.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, claims.sub + ":" + claims.session_id);
+    return "";
+  } catch { return "Bağlantı geçersiz veya süresi dolmuş. Yeni bağlantı isteyin."; }
+}
+const passwordLinkError = preparePasswordLink();
+if (passwordLinkError) window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
   auth:{ persistSession:true, storageKey:SUPABASE_AUTH_STORAGE_KEY, ...(SUPABASE_AUTH_STORAGE ? { storage:SUPABASE_AUTH_STORAGE } : {}) },
 });
@@ -170,10 +187,9 @@ function authHashParams() {
   return new URLSearchParams(window.location.hash.replace(/^#/, ""));
 }
 
-function isPasswordSetupLink() {
-  const type = authHashParams().get("type") || "";
-  if (type === "invite" || type === "recovery") return true;
-  return typeof window !== "undefined" && (sessionStorage.getItem(CRM_PASSWORD_SETUP_PENDING_KEY) === "ok" || SUPABASE_AUTH_STORAGE?.getItem(CRM_PASSWORD_SETUP_PENDING_KEY) === "ok");
+function isPasswordSetupLink(session) {
+  const pending = SUPABASE_AUTH_STORAGE?.getItem(CRM_PASSWORD_SETUP_PENDING_KEY);
+  return !!pending && (!session || pending === authSessionIdentity(session));
 }
 
 function authErrorMessage(error) {
@@ -13441,6 +13457,261 @@ function LessonCreditWhatsAppSheet({ prompt,onVerify,onClose }) {
   </Sheet>;
 }
 
+// Only the temporary sign-in may outlive the form's wait, so even a late reply
+// can be signed out. It never enters CRM storage or the SDK's auth listeners.
+let checkingPassword = false;
+let pendingPasswordLogout = null;
+
+async function waitForPasswordCheck(start) {
+  if (navigator.onLine === false) throw new Error("PASSWORD_OFFLINE");
+  let timer, interrupt, active = true;
+  const interrupted = new Promise((_, reject) => {
+    interrupt = () => { active = false; reject(new Error("PASSWORD_INTERRUPTED")); };
+    timer = setTimeout(interrupt, 10000);
+    window.addEventListener("offline", interrupt);
+  });
+  try { return await Promise.race([start(() => active), interrupted]); }
+  finally {
+    active = false;
+    clearTimeout(timer);
+    window.removeEventListener("offline", interrupt);
+  }
+}
+
+// Retain only the short-lived access token in memory. Never retry a password
+// submission. A retry can only revoke this particular disposable session.
+function closePasswordProbe(token, expiresAt) {
+  let request, retry, expiry, retried = false;
+  const release = () => {
+    token = "";
+    clearTimeout(retry);
+    clearTimeout(expiry);
+    window.removeEventListener("online", close);
+    window.removeEventListener("pagehide", close);
+    if (pendingPasswordLogout === close) pendingPasswordLogout = null;
+  };
+  const close = () => {
+    if (request) return request;
+    if (!token || expiresAt <= Date.now()) { release(); return false; }
+    clearTimeout(retry);
+    request = (async () => {
+      let transient = true;
+      try {
+        const response = await fetch(SUPABASE_URL + "/auth/v1/logout?scope=local", {
+          method:"POST", redirect:"error", credentials:"omit", keepalive:true, signal:AbortSignal.timeout(4000),
+          headers:{ apikey:SUPABASE_KEY, Authorization:"Bearer " + token, "X-Supabase-Api-Version":"2024-01-01" },
+        });
+        if (response.ok) { release(); return true; }
+        transient = response.status >= 500 || response.status === 408;
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          const reason = await response.json();
+          if ((reason?.error_code || reason?.code) === "session_not_found") { release(); return true; }
+        }
+      } catch { /* A missing reply is not proof of logout. */ }
+      if (token && transient && !retried && navigator.onLine !== false) {
+        retried = true;
+        retry = setTimeout(close, 2000);
+      }
+      return false;
+    })().finally(() => { request = null; });
+    return request;
+  };
+  pendingPasswordLogout = close;
+  window.addEventListener("online", close);
+  window.addEventListener("pagehide", close);
+  expiry = setTimeout(release, Math.max(0, expiresAt - Date.now()));
+  return close();
+}
+
+async function checkCurrentPassword(current, password, stillCurrent) {
+  if (checkingPassword) throw new Error("PASSWORD_PENDING");
+  checkingPassword = true;
+  try {
+    if (pendingPasswordLogout && !await pendingPasswordLogout()) throw new Error("PASSWORD_CLEANUP");
+    if (!stillCurrent()) throw new Error("PASSWORD_INTERRUPTED");
+    const response = await fetch(SUPABASE_URL + "/auth/v1/token?grant_type=password", {
+      method:"POST", redirect:"error", credentials:"omit", signal:AbortSignal.timeout(25000),
+      headers:{ apikey:SUPABASE_KEY, "Content-Type":"application/json", "X-Supabase-Api-Version":"2024-01-01" },
+      body:JSON.stringify({ email:current.user.email, password }),
+    });
+    const data = await response.json();
+    if (!response.ok && (data?.error_code || data?.code) === "invalid_credentials") return false;
+    if (!response.ok || !data?.access_token) throw new Error("PASSWORD_CHECK_FAILED");
+    const claims = JSON.parse(atob(data.access_token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    if (!claims.session_id || !Number.isFinite(claims.exp) || !claims.sub ||
+        claims.sub + ":" + claims.session_id === authSessionIdentity(current) ||
+        data.access_token === current.access_token) throw new Error("PASSWORD_CHECK_FAILED");
+    const closed = await closePasswordProbe(data.access_token, claims.exp * 1000);
+    if (!closed) throw new Error("PASSWORD_CLEANUP");
+    return claims.sub === current.user.id && data.user?.id === current.user.id;
+  } finally { checkingPassword = false; }
+}
+
+function PasswordFlow({ session, change = false, onDone, onClose, onBack }) {
+  const identity = authSessionIdentity(session);
+  const epoch = SUPABASE_AUTH_STORAGE?.epoch;
+  const [step, setStep] = useState(change ? "current" : "loading");
+  const [factor, setFactor] = useState("");
+  const [value, setValue] = useState("");
+  const [again, setAgain] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const running = useRef(false);
+  const mounted = useRef(false);
+  const currentPassword = useRef("");
+  const field = useId();
+  const live = () => mounted.current && verificationSession(identity, epoch);
+  const move = next => { setValue(""); setAgain(""); setError(""); setStep(next); };
+  const stale = "Oturum değişti. Bu işlemi yeniden başlatın.";
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; currentPassword.current = ""; };
+  }, []);
+
+  // Never infer that a factor is absent from a failed request or from device trust.
+  useEffect(() => {
+    if (step !== "loading") return;
+    let active = true;
+    const load = async () => {
+      const current = verificationSession(identity, epoch);
+      if (!current) throw new Error();
+      const readAccount = () => supabase.auth.getUser(current.access_token);
+      const { data, error:readError } = await (change ? waitForPasswordCheck(readAccount) : readAccount());
+      if (!active) return;
+      if (readError || data?.user?.id !== current.user.id || !verificationSession(identity, epoch)) throw new Error();
+      const verified = (data.user.factors || []).filter(f => f.status === "verified");
+      const totp = verified.find(f => f.factor_type === "totp");
+      if (totp?.id) { setFactor(totp.id); setStep("code"); }
+      else if (!change && !verified.length) setStep("new");
+      else setError("Bu hesapta doğrulama uygulaması bulunamadı. Telefon kodu olmadan işleme devam edemiyoruz.");
+    };
+    load().catch(() => { if (active) setError("Hesap doğrulanamadı. Bağlantınızı kontrol edip tekrar deneyin."); });
+    return () => { active = false; };
+  }, [step, identity, epoch, change, retry]);
+
+  const cancelSetup = async () => {
+    if (running.current || !live()) return;
+    running.current = true;
+    setBusy(true);
+    try {
+      const result = await supabase.auth.signOut({ scope:"local" });
+      if (result.error) throw result.error;
+    } catch {
+      setError("Çıkış tamamlanamadı. Bağlantınızı kontrol edip tekrar deneyin.");
+    } finally {
+      running.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+
+  const submit = async event => {
+    event.preventDefault();
+    if (running.current) return;
+    const current = live();
+    if (!current) return setError(stale);
+    if (step === "current" && !value) return setError("Mevcut parolanızı yazın.");
+    if (step === "code" && !/^\d{6}$/.test(value)) return setError("Telefonunuzdaki 6 haneli kodu yazın.");
+    if (step === "new") {
+      if (value.length < 12) return setError("Parolanız en az 12 karakter olmalıdır.");
+      if (value !== again) return setError("Parolalar birbiriyle aynı değil.");
+      if (change && value === currentPassword.current) return setError("Mevcut parolanızdan farklı bir parola seçin.");
+    }
+    running.current = true;
+    setBusy(true);
+    setError("");
+    let saved = false;
+    try {
+      if (step === "current") {
+        const accepted = await waitForPasswordCheck(active => checkCurrentPassword(current, value, () => active() && live()));
+        if (!live()) return setError(stale);
+        if (!accepted) return setError("Mevcut parola hatalı. Tekrar deneyin.");
+        currentPassword.current = value;
+        return move("loading");
+      }
+      if (step === "code") {
+        const { data, error:codeError } = await supabase.auth.mfa.challengeAndVerify({ factorId:factor, code:value });
+        if (!live()) return setError(stale);
+        if (codeError || !data?.access_token || authSessionIdentity(data) !== identity) {
+          setValue("");
+          return setError("Kod doğrulanamadı. Uygulamadaki güncel kodu tekrar girin.");
+        }
+        return move("new");
+      }
+      if (step !== "new" || (change && (!factor || !currentPassword.current))) return setError(stale);
+      // Pin the write to the verified session, even if another tab signs in during the request.
+      const response = await fetch(SUPABASE_URL + "/auth/v1/user", {
+        method:"PUT", redirect:"error", signal:AbortSignal.timeout(20000),
+        headers:{ apikey:SUPABASE_KEY, Authorization:"Bearer " + current.access_token, "Content-Type":"application/json" },
+        body:JSON.stringify({ password:value, ...(change ? { current_password:currentPassword.current } : {}) }),
+      });
+      const result = await response.json();
+      if (!response.ok) {
+        const reason = result?.error_code || result?.code;
+        if (reason === "weak_password") return setError("Daha güçlü bir parola seçin. Büyük ve küçük harf, rakam ve özel karakter kullanın.");
+        if (reason === "same_password") return setError("Eski parolanızdan farklı bir parola seçin.");
+        if (reason === "insufficient_aal" && factor) { move("code"); return setError("Telefon kodunuzu yeniden doğrulayın."); }
+        if (response.status === 429) return setError("Çok fazla deneme yapıldı. Biraz bekleyip tekrar deneyin.");
+        return setError(change ? "Parola değiştirilemedi. İşlemi yeniden başlatın." : "Parola kaydedilemedi. Yeni bağlantı isteyin.");
+      }
+      if (result?.id !== current.user.id) throw new Error();
+      saved = true;
+      currentPassword.current = "";
+      const confirmed = live();
+      if (!confirmed) return setError(stale);
+      move("saved");
+      await onDone(confirmed);
+    } catch (failure) {
+      if (step === "current") {
+        if (!live()) return;
+        setValue("");
+        if (failure?.message === "PASSWORD_PENDING") return setError("Önceki kontrol henüz bitmedi. Biraz sonra tekrar deneyin.");
+        if (failure?.message === "PASSWORD_CLEANUP" || pendingPasswordLogout) {
+          return setError("Geçici oturumun kapandığı doğrulanamadı. Sayfayı yenilemeden bağlantı gelince tekrar deneyin.");
+        }
+        return setError("Mevcut parola doğrulanamadı. Parolanız değişmedi. Bağlantınızı kontrol edip tekrar deneyin.");
+      }
+      setError(saved ? "Parola kaydedildi. Devam etmek için yeniden giriş yapın." : step === "new"
+        ? "Parola kaydı doğrulanamadı. Yeniden denemeden önce yeni parolanızla girişi kontrol edin."
+        : "Doğrulama tamamlanamadı. Bağlantınızı kontrol edip tekrar deneyin.");
+    } finally {
+      running.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  };
+  const code = step === "code";
+  const creating = step === "new";
+  const title = code ? "Telefon kodunu gir" : change ? "Parolamı Değiştir" : "Parolanı oluştur";
+  const message = step === "current" ? "Önce mevcut CRM parolanızı doğrulayın."
+    : code ? "Doğrulama uygulamanızdaki 6 haneli kodu girin."
+    : creating ? "En az 12 karakter kullanın. Büyük ve küçük harf, rakam ve özel karakter ekleyin."
+    : step === "saved" ? "Parolanız kaydedildi." : error ? "" : "Hesap doğrulanıyor…";
+  const form = <>
+    {!change && <h2>{title}</h2>}
+    <p style={{fontSize:14,lineHeight:1.5,margin:"0 0 16px"}}>{message}</p>
+    {step !== "loading" && step !== "saved" &&
+      <form key={step} onSubmit={submit}>
+        <label htmlFor={field}>{code ? "Doğrulama kodu" : creating ? "Yeni parola" : "Mevcut parola"}</label>
+        <input id={field} type={code ? "text" : "password"} inputMode={code ? "numeric" : undefined}
+          autoComplete={code ? "one-time-code" : creating ? "new-password" : "current-password"}
+          maxLength={code ? 6 : undefined} value={value} disabled={busy} style={change ? INP : undefined}
+          onChange={e=>{setValue(code ? e.target.value.replace(/\D/g,"") : e.target.value); setError("");}} />
+        {creating && <>
+          <label htmlFor={field+"-again"} style={{display:"block",marginTop:13}}>Yeni parola tekrar</label>
+          <input id={field+"-again"} type="password" autoComplete="new-password" value={again} disabled={busy}
+            style={change ? INP : undefined} onChange={e=>{setAgain(e.target.value); setError("");}} />
+        </>}
+        <div style={{marginTop:12}}><Btn disabled={busy} bg="#5b42d6">{busy ? "Lütfen bekleyin…"
+          : code ? "Kodu Doğrula" : !creating ? "Devam Et" : change ? "Yeni Parolayı Kaydet" : "Parolayı Kaydet ve CRM'e Gir"}</Btn></div>
+      </form>}
+    {error && <p role="alert" style={{color:"#b2332a",fontSize:13,marginTop:8}}>{error}</p>}
+    {error && step === "loading" && <Btn disabled={busy} onClick={()=>{setError(""); setRetry(n=>n+1);}}>Tekrar Dene</Btn>}
+    {!change && <button type="button" disabled={busy} onClick={cancelSetup} style={{background:"transparent",color:"#756f7a",border:"1px solid #ded9d3"}}>Güvenli çıkış yap</button>}
+  </>;
+  return change ? <Sheet title={title} onBack={()=>{if (!running.current) onBack();}} onClose={()=>{if (!running.current) onClose();}}>{form}</Sheet> : form;
+}
+
 export default function App() {
   const preferredPeriodSchemaReadyRef = useRef(false);
   const [periodLoadIssue,setPeriodLoadIssue] = useState(null);
@@ -13453,7 +13724,6 @@ export default function App() {
   const [authMode, setAuthMode] = useState(() => isPasswordSetupLink() ? "set-password" : "supabase");
   const [authEmail, setAuthEmail] = useState("");
   const [authPassword, setAuthPassword] = useState("");
-  const [authPasswordAgain, setAuthPasswordAgain] = useState("");
   const [authSession, setAuthSession] = useState(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [mfaFactorId, setMfaFactorId] = useState("");
@@ -13862,6 +14132,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (passwordLinkError) return;
     let active = true;
     const initializeAuth = async () => {
       const epoch = SUPABASE_AUTH_STORAGE?.epoch;
@@ -13883,8 +14154,12 @@ export default function App() {
         }
       }
       setAuthSession(session);
-      if (session && isPasswordSetupLink()) {
+      if (session && isPasswordSetupLink(session)) {
         setAuthMode("set-password");
+        setGiris(false);
+      } else if (["invite", "recovery"].includes(INITIAL_AUTH_LINK_TYPE) && !passwordLinkError && isPasswordSetupLink()) {
+        setAuthMode("supabase");
+        setAuthError("Bağlantı doğrulanamadı. Yeni bağlantı isteyin.");
         setGiris(false);
       } else if (session) {
         await routeStaffMfa(session);
@@ -13929,8 +14204,7 @@ export default function App() {
       if (event === "PASSWORD_RECOVERY") {
         cancelVerificationPreparation();
         pausedFormRef.current = null;
-        sessionStorage.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, "ok");
-        SUPABASE_AUTH_STORAGE?.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, "ok");
+        SUPABASE_AUTH_STORAGE?.setItem(CRM_PASSWORD_SETUP_PENDING_KEY, authSessionIdentity(session));
         sessionStorage.removeItem(CRM_AUTH_KEY);
         sessionStorage.removeItem(CRM_AUTH_METHOD_KEY);
         setAuthMode("set-password");
@@ -14170,49 +14444,31 @@ export default function App() {
     setAuthBusy(true);
     setAuthError("");
     setAuthNotice("");
-    const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim());
-    if (error) setAuthError(authErrorMessage(error));
-    else setAuthNotice("E-posta kayıtlıysa parola yenileme bağlantısı gönderildi.");
-    setAuthBusy(false);
-  };
-
-  const handlePasswordSetup = async () => {
-    if (authBusy) return;
-    if (!authSession?.user) {
-      setAuthError("Davet oturumu bulunamadı. Yeni davet bağlantısını bu cihazda bir kez açın.");
-      return;
-    }
-    if (authPassword.length < 12) {
-      setAuthError("Parolanız en az 12 karakter olmalıdır.");
-      return;
-    }
-    if (authPassword !== authPasswordAgain) {
-      setAuthError("Parolalar birbiriyle aynı değil.");
-      return;
-    }
     try {
-      setAuthBusy(true);
-      setAuthError("");
-      const { data, error } = await supabase.auth.updateUser({ password:authPassword });
-      if (error || !data?.user) {
-        setAuthError(authErrorMessage(error));
-        setAuthBusy(false);
-        return;
-      }
-      const { data:sessionData } = await supabase.auth.getSession();
-      const session = sessionData?.session;
-      if (session && typeof window !== "undefined") {
-        sessionStorage.removeItem(CRM_PASSWORD_SETUP_PENDING_KEY);
-        SUPABASE_AUTH_STORAGE?.removeItem(CRM_PASSWORD_SETUP_PENDING_KEY);
-        window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
-      }
-      if (session) await routeStaffMfa(session);
-      setAuthBusy(false);
+      const { error } = await supabase.auth.resetPasswordForEmail(authEmail.trim());
+      if (error) setAuthError("Bağlantı istenemedi. Biraz bekleyip tekrar deneyin.");
+      else setAuthNotice("E-posta kayıtlıysa parola yenileme bağlantısı gönderildi.");
     } catch {
-      setGiris(false);
-      setAuthError("Doğrulama tamamlanamadı. Bağlantıyı ve tarayıcı depolamasını kontrol edip tekrar deneyin.");
+      setAuthError("Bağlantınızı kontrol edip tekrar deneyin.");
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const finishPasswordSetup = async session => {
+    if (!isPasswordSetupLink(session) || !SUPABASE_AUTH_STORAGE?.matches(session)) return;
+    SUPABASE_AUTH_STORAGE.removeItem(CRM_PASSWORD_SETUP_PENDING_KEY);
+    window.history.replaceState({}, document.title, window.location.pathname + window.location.search);
+    setAuthPassword("");
+    setAuthError("");
+    setAuthReady(false);
+    setAuthMode("supabase");
+    try {
+      await routeStaffMfa(session);
+    } catch {
+      setAuthError("Parola kaydedildi. Devam etmek için yeniden giriş yapın.");
+    } finally {
+      setAuthReady(true);
     }
   };
 
@@ -14343,7 +14599,6 @@ export default function App() {
     setAuthMode("supabase");
     setAuthEmail("");
     setAuthPassword("");
-    setAuthPasswordAgain("");
     setMfaFactorId("");
     setMfaCode("");
     setMfaEnrollment(null);
@@ -21076,6 +21331,14 @@ export default function App() {
     normalLessonMakeupCompletionIssue,packagePaymentIssue]);
   useEffect(()=>{ if (resumedForm) setResumedForm(null); },[resumedForm]);
 
+  if (passwordLinkError) return <>
+    <style>{MIZAN_UI_CSS}</style>
+    <div className="crm-login-panel"><div className="crm-login-card">
+      <h2>Bağlantı açılamadı</h2><p role="alert">{passwordLinkError}</p>
+      <button onClick={()=>window.location.reload()}>CRM’e Dön</button>
+    </div></div>
+  </>;
+
   if (!giris) {
     return (
       <>
@@ -21108,32 +21371,9 @@ export default function App() {
                 Güvenli çıkış yap
               </button>
             </>
-          ) : authMode === "set-password" ? (
-            <>
-              <h2>Parolanı oluştur</h2>
-              <p>Yönetici hesabını tamamlamak için yalnızca sana ait güçlü bir parola belirle.</p>
-              <label>Yeni parola</label>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={authPassword}
-                onChange={e => { setAuthPassword(e.target.value); setAuthError(""); }}
-                placeholder="En az 12 karakter"
-              />
-              <label style={{marginTop:13}}>Yeni parola tekrar</label>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={authPasswordAgain}
-                onChange={e => { setAuthPasswordAgain(e.target.value); setAuthError(""); }}
-                onKeyDown={e => { if (e.key === "Enter") handlePasswordSetup(); }}
-                placeholder="Parolanızı tekrar girin"
-              />
-              {authError && <p style={{ color:"#dc5d51", fontSize:12, fontWeight:700, margin:"9px 0 0" }}>{authError}</p>}
-              <button disabled={authBusy} onClick={handlePasswordSetup} style={{opacity:authBusy ? .65 : 1}}>
-                {authBusy ? "Kaydediliyor..." : "Parolayı Kaydet ve CRM'e Gir"}
-              </button>
-            </>
+          ) : authMode === "set-password" && authSession && isPasswordSetupLink(authSession) ? (
+            <PasswordFlow key={authSessionIdentity(authSession)} session={authSession}
+              onDone={finishPasswordSetup} />
           ) : authMode === "mfa-enroll" ? (
             <>
               <h2>İki adımlı güvenliği kur</h2>
@@ -21909,11 +22149,18 @@ export default function App() {
 
       {showSecurityMenu ? (
         <div data-crm-security>
-        <Sheet title="Hesap ve cihaz güvenliği" subtitle="Nasıl çıkış yapmak istediğinizi seçin" onClose={()=>{ if(!authBusy) setShowSecurityMenu(false); }}>
-          <p style={{fontSize:13,color:"#666",lineHeight:1.6,margin:"0 0 16px"}}>Güvenli çıkış, açık oturumunuzu ve bu tarayıcıdaki oturum kayıtlarını sonlandırır. Yeniden girişte parolanız gerekir. Daha önce verilen 30 günlük cihaz güveni hâlâ geçerliyse doğrulama kodu atlanabilir. Cihazı unutmak bu güveni de iptal eder ve oturumu açık tut tercihini kapatır.</p>
-          <Btn bg="#5b42d6" onClick={()=>handleSecureLogout(false)}>Yalnızca Güvenli Çıkış</Btn>
-          <Btn bg="#dc5d51" outline onClick={()=>handleSecureLogout(true)}>Çıkış Yap ve Bu Cihazı Unut</Btn>
-        </Sheet>
+        {showSecurityMenu === "password" && authorizedAuthSessionRef.current === authSessionIdentity(authSession) ? (
+          <PasswordFlow key={authSessionIdentity(authSession)} session={authSession} change
+            onBack={()=>setShowSecurityMenu(true)} onClose={()=>setShowSecurityMenu(false)}
+            onDone={()=>{ setShowSecurityMenu(false); setAuthPassword(""); pop("Parolanız değiştirildi.", 4500); }} />
+        ) : (
+          <Sheet title="Hesap ve cihaz güvenliği" onClose={()=>{ if(!authBusy) setShowSecurityMenu(false); }}>
+            <Btn bg="#5b42d6" outline onClick={()=>setShowSecurityMenu("password")}>Parolamı Değiştir</Btn>
+            <p style={{fontSize:13,color:"#666",lineHeight:1.6,margin:"0 0 16px"}}>Güvenli çıkış, açık oturumunuzu ve bu tarayıcıdaki oturum kayıtlarını sonlandırır. Yeniden girişte parolanız gerekir. Daha önce verilen 30 günlük cihaz güveni hâlâ geçerliyse doğrulama kodu atlanabilir. Cihazı unutmak bu güveni de iptal eder ve oturumu açık tut tercihini kapatır.</p>
+            <Btn bg="#5b42d6" onClick={()=>handleSecureLogout(false)}>Yalnızca Güvenli Çıkış</Btn>
+            <Btn bg="#dc5d51" outline onClick={()=>handleSecureLogout(true)}>Çıkış Yap ve Bu Cihazı Unut</Btn>
+          </Sheet>
+        )}
         </div>
       ) : null}
 
