@@ -5614,6 +5614,18 @@ function readProgramChangeIssue(actor) {
   return issue;
 }
 
+// A different tab can settle the same request while a read is in flight.
+function scheduleIssueStored(kind,issue,requirePending=false) {
+  try {
+    const move = kind === "move";
+    const saved = move ? readSingleLessonMoveIssue(issue.actorUserId) : readProgramChangeIssue(issue.actorUserId);
+    return saved?.operationId === issue.operationId && saved.branchId === issue.branchId
+      && (!requirePending || (["writing","unknown"].includes(saved.state) && !saved.invalid && !saved.knownRejected))
+      && (move ? programJSON(saved.requestPayload) === programJSON(issue.requestPayload)
+        : saved.bookingMode === issue.bookingMode && programJSON(saved.params) === programJSON(issue.params));
+  } catch { return false; }
+}
+
 function programChangeRequest(params) {
   return {studentId:params.p_student_id,branchId:params.p_branch_id,expectedRecordVersion:params.p_expected_record_version,
     slots:params.p_slots,profileChanges:params.p_profile_changes,previewSignature:params.p_preview_signature};
@@ -19349,7 +19361,7 @@ export default function App() {
       || currentBranch?.id !== issue.branchId) return { ok:false };
     const generation = protectedDataLoadGenerationRef.current;
     const currentContext = () => generation === protectedDataLoadGenerationRef.current && issue.actorUserId === singleLessonMoveActorRef.current
-      && singleLessonMoveIssueRef.current?.operationId === issue.operationId;
+      && singleLessonMoveIssueRef.current?.operationId === issue.operationId && (singleLessonMoveWritingRef.current || scheduleIssueStored("move",issue));
     singleLessonMoveCheckingRef.current = true;
     setSingleLessonMoveChecking(true);
     try {
@@ -20472,7 +20484,8 @@ export default function App() {
   const checkProgramChange = async (issue=programChangeIssueRef.current) => {
     if(!issue?.params || issue.actorUserId!==programChangeActorRef.current || issue.branchId!==currentBranch?.id || !browserOnline || programChangeCheckingRef.current) return false;
     const generation=protectedDataLoadGenerationRef.current;
-    const isCurrent=()=>issue.actorUserId===programChangeActorRef.current && generation===protectedDataLoadGenerationRef.current && programChangeIssueRef.current?.operationId===issue.operationId;
+    const isCurrent=()=>issue.actorUserId===programChangeActorRef.current && generation===protectedDataLoadGenerationRef.current && programChangeIssueRef.current?.operationId===issue.operationId
+      && (programChangeWritingRef.current || scheduleIssueStored("program",issue));
     programChangeCheckingRef.current=true;setProgramChangeChecking(true);
     try {
       if(issue.bookingMode===true) {
@@ -20509,6 +20522,85 @@ export default function App() {
       const cleared=clearProgramChange(issue);if(cleared)pop("Program değişikliği veritabanından doğrulandı");return cleared;
     } catch {if(isCurrent())rememberProgramChange({...issue,state:"unknown"});return false;}
     finally {programChangeCheckingRef.current=false;setProgramChangeChecking(false);}
+  };
+
+  // Reuse the original writer's Web Lock. Only the server can settle an unanswered request.
+  const canCancelSchedule = (kind,issue) => {
+    if (!issue || !["writing","unknown"].includes(issue.state) || issue.knownRejected || issue.invalid
+      || issue.actorUserId !== authSession?.user?.id || issue.branchId !== currentBranch?.id
+      || accessContext?.profileRole !== "admin") return false;
+    const move = kind === "move";
+    if (move ? singleLessonMoveWritingRef.current : programChangeWritingRef.current) return false;
+    const studentId = move ? issue.requestPayload?.studentId : issue.params?.p_student_id;
+    const version = move ? issue.requestPayload?.expectedRecordVersion : issue.params?.p_expected_record_version;
+    return [issue.actorUserId,issue.branchId,issue.operationId,studentId].every(id=>SINGLE_LESSON_MOVE_UUID.test(id || ""))
+      && Number.isInteger(version) && version >= 0
+      && (move ? !!issue.requestPayload?.lessonId : kind === "program" && issue.params?.p_operation_id === issue.operationId
+        && issue.params?.p_branch_id === issue.branchId);
+  };
+
+  const cancelPendingSchedule = async (kind,issue) => {
+    if (!canCancelSchedule(kind,issue) || !giris || !browserOnline || connectionRevalidationRequired) return;
+    const move = kind === "move";
+    const {actorUserId:actor,branchId,operationId} = issue;
+    const studentId = move ? issue.requestPayload.studentId : issue.params.p_student_id;
+    const version = move ? issue.requestPayload.expectedRecordVersion : issue.params.p_expected_record_version;
+    const writing = move ? singleLessonMoveWritingRef : programChangeWritingRef;
+    const checking = move ? singleLessonMoveCheckingRef : programChangeCheckingRef;
+    const setChecking = move ? setSingleLessonMoveChecking : setProgramChangeChecking;
+    const pending = move ? singleLessonMoveIssueRef : programChangeIssueRef;
+    const generation = protectedDataLoadGenerationRef.current;
+    const current = () => generation === protectedDataLoadGenerationRef.current
+      && paymentReceiptScopeRef.current?.ready && paymentReceiptScopeRef.current.actorUserId === actor
+      && paymentReceiptScopeRef.current.branchId === branchId && !writing.current
+      && pending.current?.operationId === operationId && canCancelSchedule(kind,pending.current)
+      && scheduleIssueStored(kind,issue,true);
+    const uncertain = () => {
+      if (current()) pop("Sonuç doğrulanamadı. Bağlantı düzelince aynı iptal düğmesini tekrar kullanabilirsiniz.",9000);
+    };
+    if (checking.current || writing.current) return;
+    if (!current()) return pop("Güncel işlem doğrulanamadı. Yeniden Kontrol Et ile kaydı kontrol edin.",8000);
+    if (!navigator.locks?.request) return pop("İptal için sekme kilidini destekleyen güncel bir tarayıcı gerekiyor.",8000);
+    if (!window.confirm((issue.label || (move ? "Ders taşıma" : "Program değişikliği"))
+      +"\n\nHenüz kaydedilmediyse bu istek iptal edilecek. Kaydedilmişse değişiklik korunacak. Devam edilsin mi?")) return;
+    try {
+      await navigator.locks.request((move ? "sonsuz-single-lesson-move:" : "sonsuz-program-change:")+actor,{ifAvailable:true},async lock=>{
+        if (checking.current || !current()) return;
+        if (!lock) return pop("Bu işlem başka bir sekmede sürüyor. Tamamlanınca yeniden kontrol edin.",8000);
+        checking.current=true;
+        setChecking(true);
+        try {
+          const {data,error} = await timedSingleLessonRequest(()=>supabase.rpc("cancel_pending_schedule_operation",{
+            p_kind:kind,p_operation_id:operationId,p_branch_id:branchId,p_student_id:studentId,p_actor_user_id:actor,
+          }));
+          if (!current()) return;
+          if (error || data?.kind!==kind || data.operation_id!==operationId || data.branch_id!==branchId
+            || data.student_id!==studentId || data.actor_user_id!==actor) return uncertain();
+          if (data.status==="cancelled") {
+            const fresh = await timedSingleLessonRequest(()=>supabase.from("students").select("*")
+              .eq("id",studentId).eq("branch_id",branchId).single());
+            if (!current()) return;
+            const row = fresh.data;
+            if (fresh.error || row?.id!==studentId || row.branch_id!==branchId
+              || !Number.isInteger(row.record_version) || row.record_version<version) return uncertain();
+            if (!(move ? clearSingleLessonMoveIssue(issue) : clearProgramChange(issue))) return uncertain();
+            const refresh = s=>s?.id===studentId && s.branch_id===branchId && s.record_version<=row.record_version ? row : s;
+            setStudents(previous=>previous.map(refresh));
+            setDetailSt(refresh);
+            pop("Bekleyen istek iptal edildi. Güncel kayıttan yeniden işlem yapabilirsiniz.",7000);
+            return;
+          }
+          if (data.status!=="applied") return uncertain();
+        } finally {
+          checking.current=false;
+          setChecking(false);
+        }
+        // Applied is not an undo. Require the original full receipt and fresh student.
+        if (!current()) return;
+        const verified = move ? (await checkSingleLessonMoveOperation(issue)).applied : await checkProgramChange(issue);
+        if (!verified) uncertain();
+      });
+    } catch { uncertain(); }
   };
 
   const performProgramChange = async (student,profile,slots,preview) => {
@@ -21622,6 +21714,7 @@ export default function App() {
           <p style={{fontSize:12}}>İşlem sonucu henüz doğrulanmadı. Yeniden Kontrol Et yalnız kayıtları okur; program değişikliğini tekrar göndermez.</p>
           <p style={{fontSize:12}}>{visibleProgramChangeIssue.label}</p>
           <button disabled={!browserOnline || programChangeChecking || programChangeWritingRef.current} onClick={()=>checkProgramChange(visibleProgramChangeIssue)}>{programChangeChecking ? "Kontrol Ediliyor…" : "Yeniden Kontrol Et"}</button>
+          {canCancelSchedule("program",visibleProgramChangeIssue) ? <button type="button" disabled={!browserOnline || connectionRevalidationRequired || programChangeChecking || programChangeWritingRef.current} onClick={()=>cancelPendingSchedule("program",visibleProgramChangeIssue)} style={{margin:"6px 0 0 6px",color:"#9a3412"}}>Bekleyen İşlemi İptal Et</button> : null}
         </div> : null}
         {makeupReversal.issue ? <div data-makeup-reversal-control role="alert" style={{background:"#fff7ed",border:"1.5px solid #fdba74",borderRadius:14,padding:"12px 14px",marginBottom:14}}>
           <p style={{margin:"0 0 5px",fontSize:13,fontWeight:850,color:"#9a3412"}}>Telafi geri alma kontrolü</p>
@@ -21643,6 +21736,7 @@ export default function App() {
             <p style={{ margin:"0 0 8px",fontSize:12,color:"#9a3412",lineHeight:1.5 }}>{singleLessonMoveIssueMessage(visibleSingleLessonMoveIssue)}</p>
             <p style={{ fontSize:11,color:"#9a3412" }}>{visibleSingleLessonMoveIssue.label}</p>
             <button type="button" disabled={!browserOnline || singleLessonMoveChecking || singleLessonMoveWritingRef.current} onClick={()=>checkSingleLessonMoveOperation(visibleSingleLessonMoveIssue)} style={{ border:0,borderRadius:9,padding:"8px 11px",background:"#ea580c",color:"#fff",fontWeight:850 }}>{singleLessonMoveChecking ? "Kontrol Ediliyor…" : "Yeniden Kontrol Et"}</button>
+            {canCancelSchedule("move",visibleSingleLessonMoveIssue) ? <button type="button" disabled={!browserOnline || connectionRevalidationRequired || singleLessonMoveChecking || singleLessonMoveWritingRef.current} onClick={()=>cancelPendingSchedule("move",visibleSingleLessonMoveIssue)} style={{margin:"6px 0 0 6px",border:"1px solid #fdba74",borderRadius:9,padding:"8px 11px",background:"#fff",color:"#9a3412",fontWeight:850}}>Bekleyen İşlemi İptal Et</button> : null}
             {visibleSingleLessonMoveIssue.state === "not_applied" ? <button type="button" onClick={()=>clearSingleLessonMoveIssue(visibleSingleLessonMoveIssue)} style={{ marginLeft:8,border:"1px solid #fdba74",borderRadius:9,padding:"8px 11px",background:"#fff",color:"#9a3412",fontWeight:850 }}>Uyarıyı Gördüm</button> : null}
           </div>
         ) : null}
