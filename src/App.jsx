@@ -6823,13 +6823,27 @@ function emptyPeriodGoalDraft() {
   return { id:uid(), text:"", status:"" };
 }
 
+function canRemovePeriodGoalDraft(goal, goals, savedGoals) {
+  return goals.length > 1 && !savedGoals.some(saved=>saved.id===goal.id);
+}
+
+function periodGoalTextError(goals, savedGoals) {
+  const index=goals.findIndex(goal=>!goal.text);
+  if (index!==-1) {
+    const removable=canRemovePeriodGoalDraft(goals[index],goals,savedGoals);
+    return `Hedef ${index+1} boş bırakıldı. Lütfen ${removable ? "doldurun veya kaldırın" : "doldurun"}.`;
+  }
+  return goals.some(goal=>goal.text.length>PERIOD_GOAL_FORM_MAX_LENGTH)
+    ? `Her hedefi en fazla ${PERIOD_GOAL_FORM_MAX_LENGTH} karakterle yazın.` : "";
+}
+
 function PeriodGoalFields({ goals, onChange, savedGoals, results=false, lockedText=false, adding=true, carryIds, onCarryChange, disabled=false }) {
   const fieldId=useId();
   const changeGoal=(id,changes)=>onChange(goals.map(goal=>goal.id===id ? {...goal,...changes} : goal));
   return <>
     {goals.map((goal,index)=>{
       const id=fieldId+"-"+goal.id;
-      const removable=goals.length > 1 && !savedGoals.some(saved=>saved.id===goal.id);
+      const removable=canRemovePeriodGoalDraft(goal,goals,savedGoals);
       return <div key={goal.id} style={{ marginBottom:10, padding:"8px 10px", background:"#fff", border:"1px solid #e9d5ff", borderRadius:10 }}>
         <label style={{ ...LBL, marginTop:0 }} htmlFor={id}>Hedef {index+1}</label>
         <textarea id={id} style={{ ...INP, resize:"vertical", minHeight:62 }} rows={2} maxLength={PERIOD_GOAL_FORM_MAX_LENGTH}
@@ -6859,7 +6873,7 @@ function PeriodGoalFields({ goals, onChange, savedGoals, results=false, lockedTe
         }} style={{ background:"transparent", color:"#6d28d9", border:0, padding:"8px 0 0", fontFamily:"inherit", fontSize:12, fontWeight:700 }}>Hedef {index+1} taslağını çıkar</button> : null}
       </div>;
     })}
-    {adding ? <Btn bg="#7e22ce" outline disabled={disabled || goals.length >= PERIOD_GOAL_FORM_MAX_GOALS} onClick={()=>onChange([...goals,emptyPeriodGoalDraft()])}>Hedef Ekle</Btn> : null}
+    {adding ? <Btn bg="#7e22ce" outline disabled={disabled || goals.length >= PERIOD_GOAL_FORM_MAX_GOALS} onClick={()=>onChange([...goals,emptyPeriodGoalDraft()])}>+ Yeni Bir Hedef Daha Ekle</Btn> : null}
   </>;
 }
 
@@ -6884,10 +6898,8 @@ function PeriodGoalPlanningForm({ formRef, resume, state, onSave, disabled=false
   const submit=async action=>{
     if (busyRef.current || disabled || stale || !onSave) return;
     const updates=goals.map(goal=>({id:goal.id,text:goal.text.trim()}));
-    if (action==="save" && updates.some(goal=>!goal.text || goal.text.length>PERIOD_GOAL_FORM_MAX_LENGTH)) {
-      setError("Her hedefi en fazla 300 karakterle yazın.");
-      return;
-    }
+    const textError=action==="save" ? periodGoalTextError(updates,savedGoals) : "";
+    if (textError) { setError(textError); return; }
     busyRef.current=true;
     setBusyAction(action);
     setError("");
@@ -8262,7 +8274,8 @@ function PeriodGoalEvaluationForm({ title, subtitle, context, stats, correction,
   const submit=async ()=>{
     if (busyRef.current || disabled) return;
     const completed=goals.map(goal=>({id:goal.id,text:goal.text.trim(),status:goal.status}));
-    if (completed.some(goal=>!goal.text || goal.text.length>PERIOD_GOAL_FORM_MAX_LENGTH)) { setError("Her hedefi en fazla 300 karakterle yazın."); return; }
+    const textError=periodGoalTextError(completed,savedGoals);
+    if (textError) { setError(textError); return; }
     if (goalAverage===null) { setError("Her hedefin sonucunu seçin."); return; }
     if (!stats || (!correction && !stats.newEvaluationEligible)) { setError("Bu dönemin normal ders puanları doğrulanamadı."); return; }
     if (correction && (!reason.trim() || reason.trim().length>500 || !changed)) { setError("Bir hedef sonucunu değiştirip düzeltme nedenini yazın."); return; }
