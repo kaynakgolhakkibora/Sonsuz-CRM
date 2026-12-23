@@ -5525,7 +5525,108 @@ function TelafiSheet({ formRef, resume, detailTab, record, student, onClose, onS
   );
 }
 
+// Use the same start date, program cutoff and single-move exclusions as a
+// new package. This is a local estimate only. No lessons are persisted.
+function weeklyHistoryNextLesson(student,schedule,positions) {
+  const last=[...schedule].sort((a,b)=>new Date(b.date)-new Date(a.date))[0];
+  const slots=getStudentSlots(student);
+  if(!slots.length || !last || !Number.isFinite(Date.parse(last.date)))return null;
+  let from=new Date(new Date(last.date).getTime()+86400000);
+  if(student.program_effective_on) {
+    if(!isValidLocalDateInput(student.program_effective_on))return null;
+    const effective=new Date(student.program_effective_on+"T00:00:00+03:00");
+    if(from<effective)from=effective;
+  }
+  return buildScheduleSlots(slots,1,from,getLessonDuration(student),new Set(positions))[0];
+}
+
+function WeeklyHistorySheet({student,control,valid,onClose,onBack}) {
+  const [entries,setEntries]=useState([]),[more,setMore]=useState(false);
+  const [loading,setLoading]=useState(true),[error,setError]=useState(""),[offer,setOffer]=useState(null);
+  const [saving,setSaving]=useState(false);
+  const request=useRef(0),writing=useRef(false);
+  const date=value=>calendarDateLabel(value,{day:"numeric",month:"long",year:"numeric"});
+  const saved=value=>new Date(value).toLocaleString("tr-TR",{timeZone:CALENDAR_READ_ZONE,day:"numeric",month:"long",
+    year:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+  const text={fontSize:13,lineHeight:1.5,color:"#57534e",margin:"0 0 12px"};
+  const card={border:"1px solid #e5e7eb",borderRadius:14,padding:12,marginBottom:8,fontSize:14,lineHeight:1.5};
+  const close=()=>{if(!writing.current)onClose();};
+  const load=async(entry=null)=>{
+    const n=++request.current;
+    setLoading(true);setError("");
+    const response=await control.history(student.id,student.record_version,entry,entries);
+    if(n!==request.current)return;
+    setLoading(false);
+    if(!response){setError("Kaydırma doğrulanamadı. Öğrenci kartını yeniden açın.");return;}
+    if(entry)setOffer({...response,entry});
+    else {setEntries(response.entries);setMore(response.hasMore);}
+  };
+  useEffect(()=>{
+    if(valid)load();
+    return ()=>{request.current++;};
+  },[]);
+  if(!valid && !saving)return <Sheet title="Kaydırma Geçmişi" onClose={close}>
+    <p role="alert">Kayıt veya bağlantı değişti. Güncel öğrenci kartını yeniden açın.</p>
+  </Sheet>;
+  if(offer) {
+    const {entry,data,changes,nextBefore,nextAfter}=offer;
+    const affected=new Set(changes.map(c=>c.before.id));
+    const unchanged=splitCurrentAndArchivedLessons(student).current.filter(l=>!affected.has(l.id));
+    return <Sheet key="preview" title="Kaydırmayı Geri Al" subtitle={student.name} onClose={close}>
+      <p style={text}>İşlem · {saved(entry.savedAt)}</p>
+      <p style={{fontSize:14,lineHeight:1.5,margin:"0 0 12px"}}>
+        {changes.length} dersin tarihi {data.days/7} hafta geri alınacak. {data.keptCount===1 ? "Sonraki kaydırma korunacak."
+          : data.keptCount>1 ? "Sonraki "+data.keptCount+" kaydırma korunacak." : ""} Saatler değişmeyecek.
+      </p>
+      {unchanged.length>0 ? <div style={{...card,background:"#f9fafb"}}>
+        <strong>Mevcut dönemde aynı kalacak dersler</strong>
+        {unchanged.map(l=><div key={l.id} style={{fontSize:13}}>{date(l.date)} · {calendarLessonTime(student,l)} · {packageLessonStatusText(l)}</div>)}
+      </div> : null}
+      <ol aria-label="Değişecek dersler" style={{padding:0,margin:0,listStyle:"none"}}>
+        {changes.map(({before,after})=><li key={before.id} style={{...card,background:"#fffbeb",borderColor:"#fde68a"}}>
+          <div style={{color:"#57534e"}}>Şimdi · {date(before.date)} · {calendarLessonTime(student,before)}</div>
+          <strong style={{color:"#92400e"}}>Yeni · {date(after.date)} · {calendarLessonTime(student,after)}</strong>
+        </li>)}
+      </ol>
+      <div style={{...card,background:"#eef2ff",borderColor:"#c7d2fe",color:"#3730a3"}}>
+        <strong>Sonraki paketin tahmini başlangıcı</strong>
+        {nextBefore && nextAfter ? <>
+          <div>Şimdi · {date(nextBefore.date)} · {nextBefore.time}</div>
+          <div>Yeni · {date(nextAfter.date)} · {nextAfter.time}</div>
+        </> : <div>Programdan hesaplanamadı.</div>}
+      </div>
+      <p style={text}>Yeni paket yüklenmez. Katılım ve ders hakları korunur. Telafi oluşturulmaz.</p>
+      <Btn bg="#a84408" disabled={saving || !valid} onClick={async()=>{
+        if(writing.current || !valid)return;
+        writing.current=true;setSaving(true);
+        try { await control.apply(student.id,changes[0].before.id,offer); }
+        finally { writing.current=false;setSaving(false);onClose(); }
+      }}>{saving?"Kontrol ediliyor…":"Kaydırmayı Geri Al"}</Btn>
+      <Btn outline disabled={saving} onClick={()=>setOffer(null)}>Vazgeç</Btn>
+    </Sheet>;
+  }
+  const states={undone:"Geri alındı",past:"Geçmiş ders içeriyor",locked:"Geri alınamıyor"};
+  return <Sheet key="history" title="Kaydırma Geçmişi" subtitle={student.name} onClose={close} onBack={onBack}>
+    <p style={text}>En yeni işlem en üstte. Geri almadan önce değişecek tarihleri kontrol edebilirsin.</p>
+    {entries.map(e=>{
+      const available=e.status==="available";
+      return <div key={e.sourceOperationId} style={{...card,...(available?{borderColor:"#c7d2fe",background:"#f5f7ff"}:{})}}>
+        <div style={{...text,marginBottom:4}}>İşlem · {saved(e.savedAt)}</div>
+        <strong>{e.days/7} hafta ileri · {e.lessonCount} ders</strong>
+        <div style={{...text,margin:"3px 0 8px"}}>{e.lessonCount>0 ? "İlk ders · "+date(e.fromDate)+" · "+e.time : "Bu işlemde ders tarihi değişmedi."}</div>
+        {available ? <Btn outline bg="#4338ca" mb={0} disabled={loading || !!error} onClick={()=>load(e)}>Bu Kaydırmayı Geri Al</Btn>
+          : <strong style={{fontSize:13,color:e.status==="undone"?"#047857":"#92400e"}}>{states[e.status]}</strong>}
+        {e.status==="locked" && e.lessonCount>0 ? <div style={{fontSize:13}}>Dersler veya işlem sırası doğrulanamadı.</div> : null}
+      </div>;
+    })}
+    {loading ? <p role="status">Kaydırma kontrol ediliyor…</p> : error ? <p role="alert">{error}</p>
+      : !entries.length ? <p>Haftalık kaydırma kaydı bulunamadı.</p>
+      : more ? <Btn outline onClick={()=>load()}>Daha Eski Kaydırmalar</Btn> : null}
+  </Sheet>;
+}
+
 function ShiftSheet({ lesson, student, onClose, onShift, onMoveOne, undoControl }) {
+  const [historyKey,setHistoryKey]=useState(null);
   const [moving, setMoving] = useState(false);
   const movingRef = useRef(false);
   const [moveDate, setMoveDate] = useState(dateKey(lesson.date) || new Date().toISOString().split("T")[0]);
@@ -5547,6 +5648,8 @@ function ShiftSheet({ lesson, student, onClose, onShift, onMoveOne, undoControl 
     return ()=>{active=false;};
   },[key]);
   const available=canRead && offer?.key===key ? offer : null;
+  if(historyKey!==null)return <WeeklyHistorySheet student={student} control={undoControl} valid={historyKey===key && !!undoControl?.online}
+    onBack={()=>setHistoryKey(null)} onClose={onClose}/>;
   if(confirmation) {
     const valid=canRead && confirmation.key===key;
     const dateLabel=date=>calendarDateLabel(date,{day:"numeric",month:"long",year:"numeric",weekday:"short"});
@@ -5579,8 +5682,10 @@ function ShiftSheet({ lesson, student, onClose, onShift, onMoveOne, undoControl 
         {available?.data ? <Btn bg="#a84408" outline disabled={moving} onClick={()=>setConfirmation(available)}>Son Kaydırmayı Geri Al</Btn>
           : <p role="status" style={{margin:"0 0 8px",fontSize:13,lineHeight:1.45,color:"#57534e"}}>{!available ? "Son kaydırma kontrol ediliyor…"
             : available.error ? "Son kaydırma doğrulanamadı. Yeniden denemek için bu ekranı tekrar açın."
-            : "Bu ders için geri alınabilecek bir haftalık kaydırma yok."}</p>}
+            : "Son kaydırma bu ders için geri alınamıyor."}</p>}
       </div> : null}
+      {student.weekly_shift_operation_id && undoControl?.history ?
+        <Btn bg="#4338ca" outline disabled={moving || !undoControl.online} onClick={()=>setHistoryKey(key)}>Kaydırma Geçmişi</Btn> : null}
       <div style={{ background:"#f9fafb", border:"1px solid #e5e7eb", borderRadius:12, padding:12, margin:"12px 0" }}>
         <p style={{ margin:"0 0 8px", fontSize:13, color:"#666" }}>Sadece bu dersi başka bir tarih ve saate taşı.</p>
         <DatePickerField dateLabel="Ders Taşıma Tarihi" style={INP} type="date" value={moveDate} disabled={moving} onChange={e=>setMoveDate(e.target.value)} />
@@ -9296,6 +9401,45 @@ function useWeeklyScheduleShift(options) {
       return plan ? {data:result.data,changes:plan.changes,scope:before} : {error:true};
     } catch { return {error:true}; }
   };
+  const history=async(studentId,version,entry,entries)=>{
+    const p=optionsRef.current,before=scope();
+    if(!p.actor || !p.branch || !p.online || pending.current || writing.current || checking.current)return null;
+    try {
+      const cursor=entries.at(-1)?.recordVersion ?? null;
+      const args={p_student_id:studentId,p_branch_id:p.branch,p_expected_record_version:version};
+      const {data,error}=await timedSingleLessonRequest(()=>entry
+        ? p.client.rpc("preview_weekly_shift_history_undo",{...args,p_source_operation_id:entry.sourceOperationId})
+        : p.client.rpc("read_weekly_shift_history",{...args,p_before_version:cursor}));
+      const student=optionsRef.current.students.find(s=>s.id===studentId && s.record_version===version && s.branch_id===p.branch);
+      if(!student || !mounted.current || !optionsRef.current.online || programJSON(before)!==programJSON(scope())
+        || pending.current || writing.current || checking.current || error
+        || data?.studentId!==studentId || data.branchId!==p.branch || data.recordVersion!==version)return null;
+      if(entry) {
+        if(entry.status!=="available" || data.sourceOperationId!==entry.sourceOperationId || data.days!==entry.days
+          || data.changes?.length!==entry.lessonCount || !Number.isInteger(data.keptCount) || data.keptCount<0
+          || !Array.isArray(data.skippedPositions) || !data.skippedPositions.every(k=>typeof k==="string"
+            && /^\d{4}-\d{2}-\d{2}\|([01]\d|2[0-3]):[0-5]\d$/.test(k) && isValidLocalDateInput(k.slice(0,10))))return null;
+        const plan=weeklyShiftUndoPlan(student,data.changes[0].lessonId,data);
+        if(!plan)return null;
+        return {data,changes:plan.changes,scope:before,history:true,
+          nextBefore:weeklyHistoryNextLesson(student,student.schedule,data.skippedPositions),
+          nextAfter:weeklyHistoryNextLesson(student,plan.schedule,data.skippedPositions)};
+      }
+      if(!Array.isArray(data.entries) || typeof data.hasMore!=="boolean" || (data.hasMore && !data.entries.length))return null;
+      const ids=new Set(entries.map(e=>e.sourceOperationId));
+      let prev=cursor ?? version+1;
+      for(const e of data.entries) {
+        if(!SINGLE_LESSON_MOVE_UUID.test(e?.sourceOperationId || "") || ids.has(e.sourceOperationId)
+          || !Number.isInteger(e.recordVersion) || e.recordVersion<1 || e.recordVersion>=prev
+          || ![7,14].includes(e.days) || !Number.isInteger(e.lessonCount) || e.lessonCount<0 || e.lessonCount>5000
+          || !["available","undone","past","locked"].includes(e.status)
+          || !Number.isFinite(Date.parse(e.savedAt)) || (e.lessonCount>0 &&
+            (!calendarDayKey(e.fromDate) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(e.time))))return null;
+        prev=e.recordVersion;ids.add(e.sourceOperationId);
+      }
+      return {entries:[...entries,...data.entries],hasMore:data.hasMore};
+    } catch { return null; }
+  };
   const shift=async(studentId,fromLessonId,days,undo=null)=>{
     const p=optionsRef.current;
     if(!p.actor || !p.branch) return false;
@@ -9322,11 +9466,11 @@ function useWeeklyScheduleShift(options) {
       const item={...(undo?{version:2,kind:"undo",forwardToken:student.weekly_shift_operation_id}:{version:1}),
         request,changes:plan.changes,vacancies:plan.vacancies,schedule:plan.schedule,
         label:(student.name || "Öğrenci")+" · "+(undo?"Kaydırmayı geri alma":(days/7)+" hafta"),state:'writing'};
-      const success=undo?"Son kaydırma geri alındı.":(days/7)+" hafta ileri alındı";
+      const success=undo?.history?"Seçilen kaydırma geri alındı.":undo?"Son kaydırma geri alındı.":(days/7)+" hafta ileri alındı";
       if(!persist(item)){p.notify('Shift niyeti güvenli saklanamadı; kayıt gönderilmedi.',8000);return false;}
       const before=scope();writing.current=true;setBusy(true);
       try {
-        const result=await timedSingleLessonRequest(()=>p.client.rpc(undo?'undo_weekly_schedule_shift':'shift_student_schedule',{p_request:request}));
+        const result=await timedSingleLessonRequest(()=>p.client.rpc(undo?.history?'undo_weekly_shift_from_history':undo?'undo_weekly_schedule_shift':'shift_student_schedule',{p_request:request}));
         if(!current(before,item)) return false;
         if(!result.error && weeklyShiftReceipt(result.data,item)) {
           p.onSaved(result.data.student);persist({...item,state:'verified'});p.notify(success);return true;
@@ -9377,7 +9521,7 @@ function useWeeklyScheduleShift(options) {
     window.addEventListener('storage',read);window.addEventListener('focus',read);
     return()=>{window.removeEventListener('storage',read);window.removeEventListener('focus',read);};
   },[options.actor,options.branch]);
-  const undoControl={scope:scope(),online:options.online,preview:previewUndo,apply:(id,lessonId,offer)=>shift(id,lessonId,null,offer)};
+  const undoControl={scope:scope(),online:options.online,preview:previewUndo,history,apply:(id,lessonId,offer)=>shift(id,lessonId,null,offer)};
   const visibleIssue=issue?.kind==="undo" && (issue.request.actorUserId!==options.actor || issue.request.branchId!==options.branch) ? null : issue;
   return {shift,check,clear,issue:visibleIssue,busy,undoControl,cancelUndo:()=>check(pending.current,false,true),isPending:()=>!!pending.current || writing.current || checking.current};
 }
