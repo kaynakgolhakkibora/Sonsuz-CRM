@@ -5525,16 +5525,62 @@ function TelafiSheet({ formRef, resume, detailTab, record, student, onClose, onS
   );
 }
 
-function ShiftSheet({ lesson, student, onClose, onShift, onMoveOne }) {
+function ShiftSheet({ lesson, student, onClose, onShift, onMoveOne, undoControl }) {
   const [moving, setMoving] = useState(false);
   const movingRef = useRef(false);
   const [moveDate, setMoveDate] = useState(dateKey(lesson.date) || new Date().toISOString().split("T")[0]);
   const [moveTime, setMoveTime] = useState(lessonTime(student, lesson) || student.time || "10:00");
+  const [offer,setOffer]=useState(null),[confirmation,setConfirmation]=useState(null);
+  const canRead=!!(undoControl?.online && student.weekly_shift_operation_id && lesson.status==="upcoming"
+    && !student.frozen && !isStudentLeft(student) && student.schedule?.some(l=>l.id===lesson.id && l.date===lesson.date && l.status==="upcoming"));
+  const key=programJSON([undoControl?.scope,student.id,student.branch_id,student.record_version,student.weekly_shift_operation_id,lesson.id,lesson.date,canRead]);
+  const previewRef=useRef(undoControl?.preview);
+  previewRef.current=undoControl?.preview;
+  useEffect(()=>{
+    let active=true;
+    setOffer(null);
+    if(canRead && previewRef.current) {
+      previewRef.current(student.id,lesson.id,student.record_version).then(result=>{
+        if(active)setOffer({key,...result});
+      });
+    }
+    return ()=>{active=false;};
+  },[key]);
+  const available=canRead && offer?.key===key ? offer : null;
+  if(confirmation) {
+    const valid=canRead && confirmation.key===key;
+    const dateLabel=date=>calendarDateLabel(date,{day:"numeric",month:"long",year:"numeric",weekday:"short"});
+    return <Sheet title="Son Kaydırmayı Geri Al" subtitle={student.name} onClose={()=>{if(!movingRef.current)onClose();}}>
+      <p style={{fontSize:14,lineHeight:1.5,margin:"0 0 12px"}}>Son işlemde {confirmation.data.days/7} hafta ileri alınan {confirmation.changes.length} ders önceki tarihlerine dönecek. Ders saatleri değişmeyecek.</p>
+      <ol aria-label="Değişecek dersler" style={{padding:0,margin:"0 0 14px",listStyle:"none"}}>
+        {confirmation.changes.map(({before,after},i)=><li key={before.id} style={{background:"#fffbeb",border:"1px solid #fde68a",borderRadius:12,marginBottom:8,padding:12,fontSize:13,lineHeight:1.55}}>
+          <div style={{color:"#92400e",fontWeight:750}}>{i+1}. ders · {calendarLessonTime(student,before)}</div>
+          <div style={{color:"#57534e"}}>Şimdi · {dateLabel(before.date)}</div>
+          <strong>Yeni tarih · {dateLabel(after.date)}</strong>
+        </li>)}
+      </ol>
+      <p style={{fontSize:13,color:"#57534e",marginBottom:14}}>Yapılmış dersler ve ders hakları korunur. Telafi oluşturulmaz.</p>
+      {!valid && !moving ? <p role="alert">Kayıt veya bağlantı değişti. Güncel öğrenci kartını yeniden açın.</p> : null}
+      <Btn bg="#a84408" disabled={moving || !valid} onClick={async()=>{
+        if(movingRef.current || !valid)return;
+        movingRef.current=true;setMoving(true);
+        try { await undoControl.apply(student.id,lesson.id,confirmation); }
+        finally { movingRef.current=false;setMoving(false);onClose(); }
+      }}>{moving?"Kontrol ediliyor…":"Kaydırmayı Geri Al"}</Btn>
+      <Btn bg="#111" outline disabled={moving} onClick={()=>setConfirmation(null)}>Vazgeç</Btn>
+    </Sheet>;
+  }
   return (
     <Sheet title="Ders Tarihi Kaydır" subtitle={fmtDate(lesson.date)+" - "+lessonTime(student, lesson)} onClose={()=>{ if (!movingRef.current) onClose(); }}>
       <p style={{ fontSize:13, color:"#666", marginBottom:16 }}>1/2 hafta ileri alırsan bu dersten sonraki planlı dersler de aynı şekilde kayar.</p>
       <Btn bg="#6366f1" disabled={moving} onClick={() => { onShift(lesson.id, 7); onClose(); }}>1 Hafta İleri Al</Btn>
       <Btn bg="#8b5cf6" disabled={moving} onClick={() => { onShift(lesson.id, 14); onClose(); }}>2 Hafta İleri Al</Btn>
+      {canRead ? <div style={{minHeight:54,display:"grid",alignItems:"center"}}>
+        {available?.data ? <Btn bg="#a84408" outline disabled={moving} onClick={()=>setConfirmation(available)}>Son Kaydırmayı Geri Al</Btn>
+          : <p role="status" style={{margin:"0 0 8px",fontSize:13,lineHeight:1.45,color:"#57534e"}}>{!available ? "Son kaydırma kontrol ediliyor…"
+            : available.error ? "Son kaydırma doğrulanamadı. Yeniden denemek için bu ekranı tekrar açın."
+            : "Bu ders için geri alınabilecek bir haftalık kaydırma yok."}</p>}
+      </div> : null}
       <div style={{ background:"#f9fafb", border:"1px solid #e5e7eb", borderRadius:12, padding:12, margin:"12px 0" }}>
         <p style={{ margin:"0 0 8px", fontSize:13, color:"#666" }}>Sadece bu dersi başka bir tarih ve saate taşı.</p>
         <DatePickerField dateLabel="Ders Taşıma Tarihi" style={INP} type="date" value={moveDate} disabled={moving} onChange={e=>setMoveDate(e.target.value)} />
@@ -6957,7 +7003,7 @@ function PeriodGoalsPanel({ context, onSave }) {
   </details>;
 }
 
-function DetailSheet({ formRef, resume, student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, pieceVisibility, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
+function DetailSheet({ formRef, resume, student, teachers, singleLessons=[], singleLessonsLoading=false, lessonCreditModel, initialTab="takvim", onClose, onRecharge, onUndoLastPackage, onLessonClick, onShift, undoControl, onMoveOne, onTelafiDone, onTelafiPlanMessage, onTelafiEvaluationMessage, onTelafiReversal, onPieceAdd, onPieceEdit, pieceEditScope, pieceVisibility, onMesaj, onÖdemeAl, paymentSavingId="", onZamYap, onDelete, onStudentLeft, onEkDersEkle, onEkDersOdeme, onEkDersSil, onEkDersDurum, onSingleLessonOpen=()=>{}, onDuzenle, onPreviewProgram, onToggleFreeze, onPaymentEdit, onPaymentDelete, correctedLessonIds={}, periodGoalContext, onPeriodGoalsSave }) {
   const [tab, setTab] = useState(resume?.detailTab || initialTab);
   const [telafiSel, setTelafiSel] = useState(()=>resume?.kind==="makeup"
     ? student.telafi_records.find(record=>record.id===resume.targetId) : null);
@@ -7329,7 +7375,7 @@ function DetailSheet({ formRef, resume, student, teachers, singleLessons=[], sin
         </AçılırBugünBölümü>
       </Sheet>
       {telafiSel ? <TelafiSheet formRef={formRef} resume={resume?.values} detailTab={tab} onReversal={onTelafiReversal ? (record,action)=>{setTelafiSel(null);onTelafiReversal(student,record,action);} : undefined} record={telafiSel} student={student} onClose={() => setTelafiSel(null)} onSave={(id, payload) => onTelafiDone(student.id, id, payload)} onPlanMessage={(record) => { setTelafiSel(null); onTelafiPlanMessage(student, record); }} onEvaluationMessage={(record) => { setTelafiSel(null); onTelafiEvaluationMessage(student, record); }} /> : null}
-      {shiftSel ? <ShiftSheet lesson={shiftSel} student={student} onClose={() => setShiftSel(null)} onShift={(lid, days) => { onShift(student.id, lid, days); setShiftSel(null); }} onMoveOne={(lid, date, time) => onMoveOne(student.id, lid, date, time)} /> : null}
+      {shiftSel ? <ShiftSheet undoControl={undoControl} lesson={shiftSel} student={student} onClose={() => setShiftSel(null)} onShift={(lid, days) => { onShift(student.id, lid, days); setShiftSel(null); }} onMoveOne={(lid, date, time) => onMoveOne(student.id, lid, date, time)} /> : null}
       {showOdemeAl ? <OdemeAlSheet formRef={formRef} resume={resume} detailTab={tab} student={student} saving={paymentSavingId===student.id} onClose={() => setShowOdemeAl(false)} onÖdemeAl={onÖdemeAl} /> : null}
       {showPaketYukle ? <ÖdemeSheet student={student} onClose={() => setShowPaketYukle(false)} onÖdemeAl={async(sid, date, count, periodCount) => { const saved=await onRecharge(sid,date,count,periodCount); if(saved) {setShowPaketYukle(false);onClose();} return saved; }} onMesajGonder={onMesaj} /> : null}
       {showZam ? <ZamSheet student={student} onClose={() => setShowZam(false)} onSave={onZamYap} /> : null}
@@ -9088,16 +9134,43 @@ function weeklyShiftPlan(student, fromLessonId, days) {
   return {schedule,changes,vacancies};
 }
 
+// V359: the original dates come exclusively from the server's immutable receipt.
+function weeklyShiftUndoPlan(student,lessonId,data) {
+  if(data?.eligible!==true || !student?.weekly_shift_operation_id || !Array.isArray(student.schedule)
+    || !SINGLE_LESSON_MOVE_UUID.test(data.sourceOperationId || "") || data.studentId!==student.id
+    || data.branchId!==student.branch_id || data.recordVersion!==student.record_version || ![7,14].includes(data.days)
+    || !Array.isArray(data.changes) || !data.changes.length || data.changes.length>5000) return null;
+  const requested=new Map(data.changes.map(c=>[c?.lessonId,c]));
+  if(!requested.has(lessonId) || requested.size!==data.changes.length
+    || new Set(student.schedule.map(l=>l?.id)).size!==student.schedule.length) return null;
+  const changes=[],schedule=[];
+  for(const before of student.schedule) {
+    if(!before?.id)return null;
+    if(!requested.has(before.id)){schedule.push(before);continue;}
+    const c=requested.get(before.id);
+    if(!c || c!==data.changes[changes.length] || before.status!=="upcoming" || c.fromDate!==before.date
+      || typeof c.toDate!=="string" || !calendarDayKey(c.toDate)
+      || calendarDayKey(calendarAddDays(c.toDate,data.days))!==calendarDayKey(c.fromDate)
+      || calendarLessonTime(student,{...before,date:c.toDate})!==calendarLessonTime(student,before)) return null;
+    const after={...before,date:c.toDate};
+    schedule.push(after);changes.push({before,after});
+  }
+  return changes.length===requested.size ? {changes,schedule,vacancies:[]} : null;
+}
+
 function weeklyShiftReceipt(data, issue) {
   const r=data?.receipt,s=data?.student,q=issue?.request;
-  return !!(q && data.operationId===q.operationId && r?.operationId===q.operationId && r.actorUserId===q.actorUserId
+  return !!(q && data?.operationId===q.operationId && r?.operationId===q.operationId && r.actorUserId===q.actorUserId
+    && (issue.kind!=="undo" || r.sourceOperationId===q.sourceOperationId)
     && r.branchId===q.branchId && r.studentId===q.studentId && programJSON(r.request)===programJSON(q)
     && r.recordVersion===q.expectedRecordVersion+1 && Number.isFinite(Date.parse(r.savedAt))
     && programJSON(r.changes)===programJSON(issue.changes) && programJSON(r.vacancies)===programJSON(issue.vacancies)
     && s?.id===q.studentId && s.branch_id===q.branchId && typeof s.name==="string" && Number.isInteger(s.record_version) && s.record_version>=r.recordVersion
     && Array.isArray(s.schedule) && s.schedule.every(l=>l?.id && Number.isFinite(Date.parse(l.date))) && new Set(s.schedule.map(l=>l.id)).size===s.schedule.length
     && ["odemeler","telafi_records","ek_dersler"].every(key=>Object.hasOwn(s,key) && (s[key]===null || Array.isArray(s[key])))
-    && (s.record_version>r.recordVersion || (s.weekly_shift_operation_id===q.operationId && programJSON(s.schedule)===programJSON(issue.schedule))));
+    && (s.record_version>r.recordVersion || ((issue.kind==="undo"
+      ? s.last_write_id===q.operationId && s.weekly_shift_operation_id===issue.forwardToken
+      : s.weekly_shift_operation_id===q.operationId) && programJSON(s.schedule)===programJSON(issue.schedule))));
 }
 
 function weeklyShiftStoredIssue(actor) {
@@ -9105,11 +9178,41 @@ function weeklyShiftStoredIssue(actor) {
   const raw=localStorage.getItem('sonsuz-weekly-shift-v275:'+actor);
   if(!raw) return null;
   const issue=JSON.parse(raw),q=issue?.request;
-  if(issue?.version!==1 || q?.actorUserId!==actor || !SINGLE_LESSON_MOVE_UUID.test(q.operationId || '')
+  const undo=issue?.kind==="undo";
+  if(issue?.version!==(undo?2:1) || q?.actorUserId!==actor || !SINGLE_LESSON_MOVE_UUID.test(q.operationId || '')
     || !SINGLE_LESSON_MOVE_UUID.test(q.studentId || '') || !SINGLE_LESSON_MOVE_UUID.test(q.branchId || '')
-    || ![7,14].includes(q.days) || !Number.isInteger(q.expectedRecordVersion) || q.expectedRecordVersion<0
+    || (undo ? !SINGLE_LESSON_MOVE_UUID.test(q.sourceOperationId || '') || !SINGLE_LESSON_MOVE_UUID.test(issue.forwardToken || '') || q.days!==undefined
+      : issue.kind!==undefined || q.sourceOperationId!==undefined || ![7,14].includes(q.days)) || !Number.isInteger(q.expectedRecordVersion) || q.expectedRecordVersion<0
     || !Array.isArray(q.changes) || !Array.isArray(issue.changes) || !Array.isArray(issue.vacancies) || !Array.isArray(issue.schedule)) throw new Error('WEEKLY_SHIFT_LOCAL_EVIDENCE_INVALID');
   return issue;
+}
+
+function pendingShiftUndoBranch(actor) {
+  try {
+    const item=weeklyShiftStoredIssue(actor);
+    return item?.kind==="undo" ? item.request.branchId : "";
+  } catch { return ""; }
+}
+
+function WeeklyUndoNotice({shift}) {
+  const {issue,busy,undoControl}=shift;
+  const canDismiss=["not_applied","cancelled"].includes(issue.state);
+  const canCancel=!canDismiss && !["verified","conflict"].includes(issue.state);
+  const button={borderRadius:10,padding:"10px 12px",fontSize:13,fontFamily:"inherit",fontWeight:750,cursor:"pointer"};
+  return <div data-weekly-shift-control role="alert" style={{background:"#fff7ed",color:"#7c2d12",border:"1px solid #fdba74",borderRadius:14,padding:16,marginBottom:14,
+    ...(!busy ? {position:"fixed",zIndex:85,top:"max(12px, env(safe-area-inset-top))",left:"50%",transform:"translateX(-50%)",width:"min(510px, 92vw)",maxHeight:"85dvh",overflowY:"auto",boxSizing:"border-box",boxShadow:"0 6px 30px #0002"} : {})}}>
+    <strong style={{fontSize:15}}>{issue.label || "Kaydırmayı geri alma"}</strong>
+    <p style={{fontSize:13,lineHeight:1.5,margin:"6px 0 12px"}}>{busy ? "İşlemin sonucu kontrol ediliyor…"
+      : canDismiss ? "Geri alma isteği uygulanmadı. Uyarıyı kapatabilirsiniz."
+      : issue.state==="conflict" ? "Sunucunun yanıtı bu işlemle eşleşmedi. Tekrar işlem yapmadan sonucu kontrol edin."
+      : !undoControl.online ? "Bağlantı yeniden doğrulandığında sonucu kontrol edebilirsiniz."
+      : "İşlem sonucu henüz doğrulanmadı. Yeniden Kontrol Et, isteği tekrarlamadan sonucu sorgular."}</p>
+    <div style={{display:"flex",flexWrap:"wrap",gap:8}}>
+      {canDismiss ? <button type="button" style={button} disabled={busy} onClick={()=>shift.clear(issue)}>Uyarıyı Gördüm</button>
+        : <button type="button" style={{...button,border:0,background:"#a84408",color:"#fff"}} disabled={busy || !undoControl.online} onClick={()=>shift.check()}>{busy?"Kontrol Ediliyor…":"Yeniden Kontrol Et"}</button>}
+      {canCancel && !busy ? <button type="button" style={{...button,border:"1px solid #fdba74",background:"#fff",color:"#9a3412"}} disabled={!undoControl.online} onClick={()=>shift.cancelUndo()}>Bekleyen Geri Almayı İptal Et</button> : null}
+    </div>
+  </div>;
 }
 
 function useWeeklyScheduleShift(options) {
@@ -9117,7 +9220,10 @@ function useWeeklyScheduleShift(options) {
   const pending=useRef(null),writing=useRef(false),checking=useRef(false),held=useRef(false),mounted=useRef(false);
   const [issue,setIssue]=useState(null),[busy,setBusy]=useState(false);
   const hold=value=>{if(held.current!==value){held.current=value;optionsRef.current.onHold(value);}};
-  const show=value=>{pending.current=value;setIssue(value);hold(!!value);};
+  const show=value=>{
+    if(value?.kind==="undo" && value.request.branchId!==optionsRef.current.branch)value=null;
+    pending.current=value;setIssue(value);hold(!!value);
+  };
   const scope=()=>[optionsRef.current.actor,optionsRef.current.branch,optionsRef.current.generation];
   const current=(before,item)=>mounted.current && programJSON(scope())===programJSON(before)
     && pending.current?.request?.operationId===item.request.operationId;
@@ -9140,14 +9246,23 @@ function useWeeklyScheduleShift(options) {
       show(null);return true;
     } catch { return false; }
   };
-  const check=async(item=pending.current,knownRejected=false)=>{
+  const check=async(item=pending.current,knownRejected=false,cancelUndo=false)=>{
     const p=optionsRef.current;
     if(!item?.request || item.invalid || checking.current || item.request.actorUserId!==p.actor || item.request.branchId!==p.branch || !p.online) return false;
+    const undo=item.kind==="undo",q=item.request;
+    if(cancelUndo && (!undo || writing.current || !window.confirm("Bekleyen geri alma isteği iptal edilsin mi? Sunucu daha önce kaydettiyse işlem korunacak.")))return false;
     const before=scope();checking.current=true;setBusy(true);
     try {
-      const result=await timedSingleLessonRequest(()=>p.client.rpc('read_weekly_schedule_shift',{p_branch_id:item.request.branchId,p_operation_id:item.request.operationId}));
+      const params={p_branch_id:q.branchId,p_operation_id:q.operationId};
+      const result=await timedSingleLessonRequest(()=>cancelUndo
+        ? p.client.rpc("cancel_pending_weekly_shift_undo",{...params,p_student_id:q.studentId,p_actor_user_id:q.actorUserId})
+        : p.client.rpc(undo?"read_weekly_schedule_shift_undo":"read_weekly_schedule_shift",params));
       if(!current(before,item)) return false;
       if(result.error) throw result.error;
+      if(cancelUndo && result.data?.status==="cancelled" && result.data.operationId===q.operationId
+        && result.data.studentId===q.studentId && result.data.branchId===q.branchId && result.data.actorUserId===q.actorUserId) {
+        persist({...item,state:"cancelled"});p.notify("Bekleyen geri alma isteği iptal edildi.");return false;
+      }
       if(!result.data) {
         persist({...item,state:knownRejected || item.state==='not_applied'?'not_applied':'unknown'});
         return false;
@@ -9155,6 +9270,7 @@ function useWeeklyScheduleShift(options) {
       if(!weeklyShiftReceipt(result.data,item)) {persist({...item,state:'conflict'});return false;}
       p.onSaved(result.data.student);
       persist({...item,state:'verified'});
+      if(undo && !writing.current)p.notify("Kaydırmanın geri alındığı doğrulandı.");
       return true;
     } catch {
       if(current(before,item)) persist({...item,state:'unknown'});
@@ -9162,10 +9278,25 @@ function useWeeklyScheduleShift(options) {
     } finally {
       checking.current=false;
       if(mounted.current)setBusy(writing.current);
-      if(current(before,item) && !writing.current && pending.current?.state==='verified') clear(pending.current);
+      if(current(before,item) && !writing.current && ['verified','cancelled'].includes(pending.current?.state)) clear(pending.current);
     }
   };
-  const shift=async(studentId,fromLessonId,days)=>{
+  const previewUndo=async(studentId,lessonId,version)=>{
+    const p=optionsRef.current,before=scope();
+    if(!p.actor || !p.branch || !p.online || pending.current || writing.current || checking.current)return {};
+    try {
+      const result=await timedSingleLessonRequest(()=>p.client.rpc("preview_weekly_shift_undo",{
+        p_student_id:studentId,p_branch_id:p.branch,p_expected_record_version:version,p_lesson_id:lessonId
+      }));
+      if(!mounted.current || programJSON(before)!==programJSON(scope()))return {};
+      if(result.error)return {error:true};
+      if(result.data?.eligible===false)return {};
+      const student=optionsRef.current.students.find(s=>s.id===studentId && s.record_version===version && s.branch_id===p.branch);
+      const plan=weeklyShiftUndoPlan(student,lessonId,result.data);
+      return plan ? {data:result.data,changes:plan.changes,scope:before} : {error:true};
+    } catch { return {error:true}; }
+  };
+  const shift=async(studentId,fromLessonId,days,undo=null)=>{
     const p=optionsRef.current;
     if(!p.actor || !p.branch) return false;
     if(!p.online){p.notify("İnternet doğrulanmadan Shift kaydedilemez; kayıt gönderilmedi.",8000);return false;}
@@ -9176,20 +9307,37 @@ function useWeeklyScheduleShift(options) {
       const p=optionsRef.current;
       if(!mounted.current || programJSON(scope())!==programJSON(beforeLock) || !p.online || !lock || pending.current || writing.current || checking.current) return false;
       if(!p.canStart()) return false;
-      try {const saved=weeklyShiftStoredIssue(p.actor);if(saved){show(saved);p.notify('Önce bekleyen Shift sonucunu üstteki uyarıdan kontrol edin.',8000);return false;}}
+      try {const saved=weeklyShiftStoredIssue(p.actor);if(saved){show(saved);p.notify(saved.kind==="undo" && saved.request.branchId!==p.branch
+        ? "Önce geri alma isteğini gönderdiğiniz şubede sonucu kontrol edin." : "Önce bekleyen Shift sonucunu üstteki uyarıdan kontrol edin.",8000);return false;}}
       catch {show({invalid:true,state:'conflict'});return false;}
-      const student=p.students.find(s=>s.id===studentId),plan=weeklyShiftPlan(student,fromLessonId,days);
-      if(!plan || student.branch_id!==p.branch || !Number.isInteger(student.record_version) || student.record_version<0){p.notify('Ders ve güncel kayıt sürümü doğrulanamadı; Shift gönderilmedi.',8000);return false;}
-      const request={actorUserId:p.actor,branchId:p.branch,studentId,fromLessonId,days,expectedRecordVersion:student.record_version,operationId:uid(),
+      const student=p.students.find(s=>s.id===studentId);
+      const plan=undo ? weeklyShiftUndoPlan(student,fromLessonId,undo.data) : weeklyShiftPlan(student,fromLessonId,days);
+      if(!plan || student.branch_id!==p.branch || !Number.isInteger(student.record_version) || student.record_version<0
+        || (undo && (programJSON(undo.scope)!==programJSON(scope()) || programJSON(undo.changes)!==programJSON(plan.changes)))){
+        p.notify(undo?"Dersler değişti. Güncel kaydı yeniden açın.":"Ders ve güncel kayıt sürümü doğrulanamadı; Shift gönderilmedi.",8000);return false;
+      }
+      const request={actorUserId:p.actor,branchId:p.branch,studentId,fromLessonId,...(undo?{sourceOperationId:undo.data.sourceOperationId}:{days}),
+        expectedRecordVersion:student.record_version,operationId:uid(),
         changes:plan.changes.map(c=>({lessonId:c.before.id,fromDate:c.before.date,toDate:c.after.date}))};
-      const item={version:1,request,changes:plan.changes,vacancies:plan.vacancies,schedule:plan.schedule,label:(student.name || "Öğrenci")+" · "+(days/7)+" hafta",state:'writing'};
+      const item={...(undo?{version:2,kind:"undo",forwardToken:student.weekly_shift_operation_id}:{version:1}),
+        request,changes:plan.changes,vacancies:plan.vacancies,schedule:plan.schedule,
+        label:(student.name || "Öğrenci")+" · "+(undo?"Kaydırmayı geri alma":(days/7)+" hafta"),state:'writing'};
+      const success=undo?"Son kaydırma geri alındı.":(days/7)+" hafta ileri alındı";
       if(!persist(item)){p.notify('Shift niyeti güvenli saklanamadı; kayıt gönderilmedi.',8000);return false;}
       const before=scope();writing.current=true;setBusy(true);
       try {
-        const result=await timedSingleLessonRequest(()=>p.client.rpc('shift_student_schedule',{p_request:request}));
+        const result=await timedSingleLessonRequest(()=>p.client.rpc(undo?'undo_weekly_schedule_shift':'shift_student_schedule',{p_request:request}));
         if(!current(before,item)) return false;
         if(!result.error && weeklyShiftReceipt(result.data,item)) {
-          p.onSaved(result.data.student);persist({...item,state:'verified'});p.notify((days/7)+' hafta ileri alındı');return true;
+          p.onSaved(result.data.student);persist({...item,state:'verified'});p.notify(success);return true;
+        }
+        if(undo && ["PT409","23P01","PGRST202","42501","22023","22P02","P0001","P0002","23505","23514","55P03","40001","57014"].includes(result.error?.code)) {
+          const reason=result.error.code;
+          persist({...item,state:"not_applied"});
+          p.notify(reason==="23P01" ? "Geri alma yapılamadı. Önceki saatlerden biri artık dolu veya kapalı."
+            : reason==="PT409" ? "Kayıt değişti veya önceki ders saati geçti. Kaydırma geri alınmadı."
+            : "Kaydırma geri alınamadı. Güncel kaydı ve bağlantınızı kontrol edin.",9000);
+          return false;
         }
         if(result.error?.code==='PGRST202') {
           persist({...item,state:'not_applied'});p.notify('v275 Shift veritabanı kurulumu gerekli. Dersler kaydırılmadı.',9000);return false;
@@ -9197,7 +9345,8 @@ function useWeeklyScheduleShift(options) {
         persist({...item,state:'unknown'});
         const rejected=['23P01','22023','22P02','42501','40001','P0001','P0002','23502','23503','23505','23514','55P03','57014'].includes(result.error?.code);
         const verified=await check(pending.current,rejected);
-        if(verified)p.notify((days/7)+' hafta ileri alındı');
+        if(verified)p.notify(success);
+        else if(undo)p.notify("Geri alma sonucu doğrulanamadı. Üstteki Yeniden Kontrol Et düğmesini kullanın.",9000);
         else p.notify('Shift sonucu henüz doğrulanmadı. Üstteki Yeniden Kontrol Et yalnız kaydı okur; işlemi yeniden göndermeyin.',9000);
         return verified;
       } catch {
@@ -9206,7 +9355,10 @@ function useWeeklyScheduleShift(options) {
       } finally {
         writing.current=false;
         if(mounted.current)setBusy(checking.current);
-        if(current(before,item) && pending.current?.state==='verified')clear(pending.current);
+        if(current(before,item)) {
+          if(pending.current?.state==='verified' || (undo && pending.current?.state==="not_applied"))clear(pending.current);
+          if(undo && pending.current)p.onUndoPending();
+        }
       }
     });
   };
@@ -9224,8 +9376,10 @@ function useWeeklyScheduleShift(options) {
     setBusy(writing.current || checking.current);
     window.addEventListener('storage',read);window.addEventListener('focus',read);
     return()=>{window.removeEventListener('storage',read);window.removeEventListener('focus',read);};
-  },[options.actor]);
-  return {shift,check,clear,issue,busy,isPending:()=>!!pending.current || writing.current || checking.current};
+  },[options.actor,options.branch]);
+  const undoControl={scope:scope(),online:options.online,preview:previewUndo,apply:(id,lessonId,offer)=>shift(id,lessonId,null,offer)};
+  const visibleIssue=issue?.kind==="undo" && (issue.request.actorUserId!==options.actor || issue.request.branchId!==options.branch) ? null : issue;
+  return {shift,check,clear,issue:visibleIssue,busy,undoControl,cancelUndo:()=>check(pending.current,false,true),isPending:()=>!!pending.current || writing.current || checking.current};
 }
 
 async function readWeeklyShiftCalendar(client, students, scope, week, isCurrent=()=>true) {
@@ -15513,6 +15667,7 @@ export default function App() {
   };
 
   const pendingBranchIds = () => [...new Set([
+    pendingShiftUndoBranch(authSession?.user?.id),
     programChangeIssueRef.current?.branchId,
     singleLessonMoveIssueRef.current?.branchId,
     packagePaymentIssueRef.current?.branchId,
@@ -19432,6 +19587,7 @@ export default function App() {
   const weeklyShift=useWeeklyScheduleShift({
     client:supabase,actor:authSession?.user?.id || "",branch:currentBranch?.id || "",generation:protectedDataLoadGenerationRef.current,
     students,online:browserOnline && !connectionRevalidationRequired,notify:pop,
+    onUndoPending:()=>{setDetailSt(null);setDetailInitialTab("takvim");},
     onHold:value=>{branchScopedWriteCountRef.current=Math.max(0,branchScopedWriteCountRef.current+(value?1:-1));},
     onSaved:student=>setStudents(previous=>previous.map(s=>s.id===student.id && s.branch_id===student.branch_id && (s.record_version || 0)<=student.record_version ? student : s)),
     canStart:()=>{
@@ -21736,7 +21892,7 @@ export default function App() {
           <button type="button" disabled={makeupReversal.busy || !browserOnline || makeupReversal.issue.invalid} onClick={()=>makeupReversal.check()}>{makeupReversal.busy?"Kontrol Ediliyor…":"Yeniden Kontrol Et"}</button>
           {makeupReversal.issue.state==="not_applied" ? <button type="button" disabled={makeupReversal.busy} onClick={()=>makeupReversal.clear(makeupReversal.issue)}>Uyarıyı Gördüm</button> : null}
         </div> : null}
-        {weeklyShift.issue ? <div data-weekly-shift-control role="alert" style={{background:"#fff7ed",border:"1px solid #fdba74",borderRadius:14,padding:14,marginBottom:14}}>
+        {weeklyShift.issue?.kind==="undo" ? <WeeklyUndoNotice shift={weeklyShift} /> : weeklyShift.issue ? <div data-weekly-shift-control role="alert" style={{background:"#fff7ed",border:"1px solid #fdba74",borderRadius:14,padding:14,marginBottom:14}}>
           <p style={{fontWeight:850}}>Shift kontrolü</p>
           <p style={{fontSize:12}}>{weeklyShift.issue.label || "Shift bilgisi"}</p>
           <p style={{fontSize:12}}>{weeklyShift.issue.state==="not_applied" ? "Shift kaydedilmedi. Uyarıyı kapatıp güncel kayıtla yeniden işlem yapabilirsiniz." : weeklyShift.issue.invalid || weeklyShift.issue.state==="conflict" ? "Shift bilgisi doğrulanamadı. İşlemi yeniden göndermeyin; kayıt kontrolü gerekiyor." : "Shift sonucu kontrol ediliyor. Yeniden Kontrol Et yalnız kaydı okur; dersleri tekrar kaydırmaz."}</p>
@@ -22333,7 +22489,7 @@ export default function App() {
       })() : null}
       {actionModal && actionModal.kind !== "telafi" ? <ActionSheet formRef={mfaFormRef} resume={actionModal.resume} student={actionPeriodStudent} periodGoalPrompt={!!actionPeriodInfo} periodGoalContext={actionGoalContext} onPeriodGoalsSave={actionGoalContext?.save} lessonId={actionModal.lessonId} corrected={normalLessonCorrectionMarkers.branchId===currentBranch?.id && normalLessonCorrectionMarkers.lessonsByStudent?.[actionModal.student.id]?.[actionModal.lessonId]===true} saving={normalLessonEvaluationBusyId===actionModal.lessonId || normalLessonMakeupBusyId===actionModal.lessonId || normalLessonInformedCancellationBusyId===actionModal.lessonId} onClose={()=>{ if (!normalLessonEvaluationWritingRef.current && !normalLessonMakeupWritingRef.current && !normalLessonInformedCancellationWritingRef.current) setActionModal(null); }} onBack={actionModal.returnTo ? ()=>{ if (normalLessonEvaluationWritingRef.current || normalLessonMakeupWritingRef.current || normalLessonInformedCancellationWritingRef.current) return; const student=students.find(s=>s.id===actionModal.returnTo.studentId); setActionModal(null); setDetailInitialTab(actionModal.returnTo.tab || "takvim"); if(student) setDetailSt(student); } : null} onAction={(a,n,l,options)=>handleAction(actionModal.student.id,a,n,l,options)} onEvaluationMessage={(record)=>{ const student=students.find(s=>s.id===actionModal.student.id); setActionModal(null); setLessonEvaluationPrompt({ student, record, type:"normal" }); }} /> : null}
       {telafiMessagePrompt ? <TelafiHakkiMesajSheet student={telafiMessagePrompt.student} record={telafiMessagePrompt.record} onClose={()=>setTelafiMessagePrompt(null)} onSent={async(result)=>{ setTelafiMessagePrompt(null); pop(result === "copied" ? "Telafi hakkı mesajı kopyalandı" : "Telafi hakkı mesajı WhatsApp'ta hazırlandı"); }} /> : null}
-      {detailSt ? <DetailSheet formRef={mfaFormRef} resume={resumedForm} student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} pieceVisibility={pieceVisibility} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
+      {detailSt ? <DetailSheet formRef={mfaFormRef} resume={resumedForm} student={detailPeriodStudent} periodGoalContext={detailGoalContext} onPeriodGoalsSave={detailGoalContext?.save} teachers={teachers} singleLessons={singleLessons} singleLessonsLoading={singleLessonsLoading} lessonCreditModel={lessonCredits.model} initialTab={detailInitialTab} correctedLessonIds={normalLessonCorrectionMarkers.branchId===currentBranch?.id ? (normalLessonCorrectionMarkers.lessonsByStudent?.[detailSt.id] || {}) : {}} onClose={()=>{ setDetailSt(null); setDetailInitialTab("takvim"); }} onRecharge={handleRecharge} onUndoLastPackage={handleUndoLastPackage} onLessonClick={(st,lid,tab)=>{ const returnTab=tab || "takvim"; setDetailSt(null); setDetailInitialTab(returnTab); setTimeout(()=>setActionModal({student:st,lessonId:lid,returnTo:{studentId:st.id,tab:returnTab}}),100); }} onShift={handleShift} undoControl={weeklyShift.undoControl} onMoveOne={handleMoveOneLesson} onTelafiDone={handleTelafiDone} onTelafiReversal={handleMakeupReversal} onTelafiPlanMessage={(student,record)=>setTelafiPlanMessagePrompt({student,record})} onTelafiEvaluationMessage={(student,record)=>{ setDetailSt(null); setLessonEvaluationPrompt({student,record,type:"telafi"}); }} onPieceAdd={handlePieceAdd} onPieceEdit={handlePieceHistoryUpdate} pieceEditScope={pieceEditScope} pieceVisibility={pieceVisibility} onMesaj={(st)=>setMesajSt(st)} onÖdemeAl={handleÖdemeKaydet} paymentSavingId={paymentSavingId} onZamYap={handleZamYap} onDelete={handleDelete} onStudentLeft={handleStudentLeft} onEkDersEkle={handleEkDersEkle} onEkDersOdeme={handleEkDersOdeme} onEkDersSil={handleEkDersSil} onEkDersDurum={handleEkDersDurum} onSingleLessonOpen={lesson=>{ setDetailSt(null); setDetailInitialTab("takvim"); setSingleLessonSheet({mode:"edit",lesson}); }} onDuzenle={handleDuzenle} onPreviewProgram={previewProgramChange} onToggleFreeze={handleToggleFreeze} onPaymentEdit={handleÖdemeDuzenle} onPaymentDelete={handleÖdemeSil} /> : null}
       {lessonCredits.sheet ? <StudentLessonCreditSheet
         key={[lessonCredits.sheet.scopeKey,lessonCredits.sheet.kind,lessonCredits.sheet.student.id,lessonCredits.sheet.grant?.id,lessonCredits.sheet.lesson?.id].join("|")}
         sheet={lessonCredits.sheet} teachers={teachers} model={lessonCredits.model} onClose={lessonCredits.closeSheet} onSave={lessonCredits.save} /> : null}
