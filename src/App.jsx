@@ -6787,7 +6787,34 @@ function StudentLessonCreditSection({ model }) {
   const actionsBlocked = busy || retryable;
   const visibleGrants = [...(grants || [])].sort((a,b) =>
     Number(a.expires_on < today) - Number(b.expires_on < today) || a.expires_on.localeCompare(b.expires_on));
+  const cancelledGrants = visibleGrants.filter(grant => grant.cancelled === true);
   const visibleLessons = [...(lessons || [])].sort((a,b) => new Date(b.starts_at) - new Date(a.starts_at));
+
+  const renderGrant = grant => {
+    const expired = grant.expires_on < today;
+    const cancelled = grant.cancelled === true;
+    const canChange = canAssign && !cancelled && Number.isSafeInteger(grant.revision);
+    const canCancel = canChange && grant.cancel_enabled === true && grant.quantity > grant.used;
+    return <div key={grant.id} style={{ borderTop:"1px solid #e9ddf4", padding:"12px 0 5px" }}>
+      <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", flexWrap:"wrap", gap:6 }}>
+        <strong style={{ color:"#312e41", fontSize:14 }}>{cancelled ? grant.used + grant.cancelled_count : grant.quantity} ders hakkı</strong>
+        {cancelled ? <span style={{ color:"#9f1239", fontSize:12, fontWeight:700 }}>İptal edildi</span> : null}
+        {canChange && grant.edit_enabled === true ? <button type="button"
+          disabled={actionsBlocked} onClick={() => model.onEdit(grant)}
+          style={{ border:"1px solid #ddd6fe", borderRadius:9, padding:"8px 12px", background:"#fff", color:"#5b21b6", fontFamily:"inherit", fontSize:12, fontWeight:750, cursor:actionsBlocked ? "not-allowed" : "pointer" }}>Düzenle</button> : null}
+      </div>
+      <p style={{ fontSize:12, color:"#5a5264", margin:"4px 0" }}>Son kullanım {lessonCreditDayLabel(grant.expires_on)}</p>
+      <p style={{ fontSize:12, color:expired ? "#9f1239" : "#5a5264", margin:"4px 0 8px", lineHeight:1.5 }}>
+        {cancelled ? `0 kullanılabilir · ${grant.cancelled_count} iptal edildi` : expired ? "Süresi doldu" : `${grant.available} kullanılabilir`}
+        {!cancelled ? ` · ${grant.planned} planlandı` : ""} · {grant.used} kullanıldı
+      </p>
+      {canAssign && !cancelled && !expired && grant.available > 0 ? <Btn bg="#6d28d9" outline disabled={actionsBlocked} onClick={() => model.onPlan(grant)}>Ders Planla</Btn> : null}
+      {canCancel && grant.planned === 0 ? <Btn bg="#b91c1c" outline disabled={actionsBlocked} onClick={() => model.onCancelGrant(grant)}>Hakkı İptal Et</Btn> : null}
+      {canCancel && grant.planned > 0 ? <p style={{ fontSize:12, lineHeight:1.5, color:"#5a5264", margin:"4px 0 8px" }}>
+        Hakkı iptal etmek için önce Randevular bölümünde bu hakka bağlı randevuları İşlem düğmesiyle sonuçlandırın.
+      </p> : null}
+    </div>;
+  };
 
   return <section style={{ margin:"12px 0", padding:14, border:"1px solid #ddd6fe", borderRadius:14, background:"#faf5ff", textAlign:"left" }}>
     <button type="button" aria-expanded={open} aria-controls={open ? contentId : undefined}
@@ -6804,31 +6831,13 @@ function StudentLessonCreditSection({ model }) {
       {readState === "ready" ? <>
         {canAssign ? <Btn bg="#6d28d9" disabled={actionsBlocked} onClick={model.onGrant}>Hak Tanımla</Btn> : null}
         {visibleGrants.length === 0 ? <p style={{ fontSize:13, color:"#64748b" }}>Tanımlanmış ders hakkı yok.</p> : null}
-        {visibleGrants.map(grant => {
-          const expired = grant.expires_on < today;
-          const cancelled = grant.cancelled === true;
-          const canChange = canAssign && !cancelled && Number.isSafeInteger(grant.revision);
-          const canCancel = canChange && grant.cancel_enabled === true && grant.quantity > grant.used;
-          return <div key={grant.id} style={{ borderTop:"1px solid #e9ddf4", padding:"12px 0 5px" }}>
-            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", flexWrap:"wrap", gap:6 }}>
-              <strong style={{ color:"#312e41", fontSize:14 }}>{cancelled ? grant.used + grant.cancelled_count : grant.quantity} ders hakkı</strong>
-              {cancelled ? <span style={{ color:"#9f1239", fontSize:12, fontWeight:700 }}>İptal edildi</span> : null}
-              {canChange && grant.edit_enabled === true ? <button type="button"
-                disabled={actionsBlocked} onClick={() => model.onEdit(grant)}
-                style={{ border:"1px solid #ddd6fe", borderRadius:9, padding:"8px 12px", background:"#fff", color:"#5b21b6", fontFamily:"inherit", fontSize:12, fontWeight:750, cursor:actionsBlocked ? "not-allowed" : "pointer" }}>Düzenle</button> : null}
-            </div>
-            <p style={{ fontSize:12, color:"#5a5264", margin:"4px 0" }}>Son kullanım {lessonCreditDayLabel(grant.expires_on)}</p>
-            <p style={{ fontSize:12, color:expired ? "#9f1239" : "#5a5264", margin:"4px 0 8px", lineHeight:1.5 }}>
-              {cancelled ? `0 kullanılabilir · ${grant.cancelled_count} iptal edildi` : expired ? "Süresi doldu" : `${grant.available} kullanılabilir`}
-              {!cancelled ? ` · ${grant.planned} planlandı` : ""} · {grant.used} kullanıldı
-            </p>
-            {canAssign && !cancelled && !expired && grant.available > 0 ? <Btn bg="#6d28d9" outline disabled={actionsBlocked} onClick={() => model.onPlan(grant)}>Ders Planla</Btn> : null}
-            {canCancel && grant.planned === 0 ? <Btn bg="#b91c1c" outline disabled={actionsBlocked} onClick={() => model.onCancelGrant(grant)}>Hakkı İptal Et</Btn> : null}
-            {canCancel && grant.planned > 0 ? <p style={{ fontSize:12, lineHeight:1.5, color:"#5a5264", margin:"4px 0 8px" }}>
-              Hakkı iptal etmek için önce Randevular bölümünde bu hakka bağlı randevuları İşlem düğmesiyle sonuçlandırın.
-            </p> : null}
-          </div>;
-        })}
+        {visibleGrants.filter(grant => grant.cancelled !== true).map(renderGrant)}
+        {cancelledGrants.length ? <details style={{ borderTop:"1px solid #e9ddf4" }}>
+          <summary style={{ padding:"10px 0", fontSize:13, fontWeight:700, color:"#5b21b6", cursor:"pointer" }}>
+            İptal Geçmişi ({cancelledGrants.length})
+          </summary>
+          {cancelledGrants.map(renderGrant)}
+        </details> : null}
       </> : null}
       {retryable ? <>
         <p role="alert" style={{ fontSize:13, color:"#92400e" }}>{error || "Bekleyen işlemin sonucunu kontrol edin."}</p>
