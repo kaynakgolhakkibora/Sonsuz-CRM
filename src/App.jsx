@@ -22866,7 +22866,7 @@ function threePeriodReportMeasures(student, periods) {
   if (noteValues.total) technical.push({id:"note-values",label:"Nota değerleri",...noteValues});
   const strengths = technical.filter(item=>item.score!==null && item.score>=80)
     .sort((a,b)=>b.score-a.score).map(item=>item.label);
-  const priorities = technical.filter(item=>item.score!==null && item.score<60)
+  const priorities = technical.filter(item=>item.score!==null && item.score<80)
     .sort((a,b)=>a.score-b.score).map(item=>item.label);
   const measuredScores = [attendance,homework,goals,active].map(item=>item.score).filter(score=>score!==null);
   return {studentId:student.id,studentName:student.name.trim(),instrument,
