@@ -6807,7 +6807,12 @@ function StudentLessonCreditSection({ model }) {
         {visibleGrants.map(grant => {
           const expired = grant.expires_on < today;
           return <div key={grant.id} style={{ borderTop:"1px solid #e9ddf4", padding:"12px 0 5px" }}>
-            <strong style={{ color:"#312e41", fontSize:14 }}>{grant.quantity} ders hakkı</strong>
+            <div style={{ display:"flex", alignItems:"center", justifyContent:"space-between", flexWrap:"wrap", gap:6 }}>
+              <strong style={{ color:"#312e41", fontSize:14 }}>{grant.quantity} ders hakkı</strong>
+              {canAssign && Number.isSafeInteger(grant.revision) && grant.edit_enabled === true ? <button type="button"
+                disabled={actionsBlocked} onClick={() => model.onEdit(grant)}
+                style={{ border:"1px solid #ddd6fe", borderRadius:9, padding:"8px 12px", background:"#fff", color:"#5b21b6", fontFamily:"inherit", fontSize:12, fontWeight:750, cursor:actionsBlocked ? "not-allowed" : "pointer" }}>Düzenle</button> : null}
+            </div>
             <p style={{ fontSize:12, color:"#5a5264", margin:"4px 0" }}>Son kullanım {lessonCreditDayLabel(grant.expires_on)}</p>
             <p style={{ fontSize:12, color:expired ? "#9f1239" : "#5a5264", margin:"4px 0 8px", lineHeight:1.5 }}>
               {expired ? "Süresi doldu" : `${grant.available} kullanılabilir`} · {grant.planned} planlandı · {grant.used} kullanıldı
@@ -6839,9 +6844,10 @@ function StudentLessonCreditSection({ model }) {
 
 function StudentLessonCreditSheet({ sheet, teachers, model, onClose, onSave }) {
   const { kind, student, grant, lesson } = sheet;
+  const editing = kind === "edit";
   const teacherOptions = teachers.filter(teacher => teacher.id && teacher.active);
-  const [quantity, setQuantity] = useState("1");
-  const [expiry, setExpiry] = useState(lessonCreditDefaultExpiry);
+  const [quantity, setQuantity] = useState(() => editing ? String(grant.quantity) : "1");
+  const [expiry, setExpiry] = useState(() => editing ? grant.expires_on : lessonCreditDefaultExpiry());
   const [teacherId, setTeacherId] = useState(() => teacherOptions.find(teacher => teacher.id === (student.teacher_id || student.teacherId))?.id || "");
   const [day, setDay] = useState("");
   const [time, setTime] = useState("");
@@ -6852,9 +6858,14 @@ function StudentLessonCreditSheet({ sheet, teachers, model, onClose, onSave }) {
   const [outcome, setOutcome] = useState("");
   const [validationError, setValidationError] = useState("");
   const id = useId(), today = turkeyDateKey();
+  const reserved = editing ? grant.used + grant.planned : 0;
+  const count = Number(quantity);
+  const remaining = count - reserved;
+  const earliestExpiry = editing && grant.last_lesson_on > today ? grant.last_lesson_on : today;
   const { busy, retryable, canWrite, error } = model;
   const disabled = busy || retryable || !canWrite;
-  const assignDisabled = disabled || model.canAssign === false;
+  const staleEdit = editing && !model.grants.some(row => row.id === grant.id && row.revision === grant.revision && row.edit_enabled === true);
+  const assignDisabled = disabled || model.canAssign === false || staleEdit;
   const planned = lesson?.lesson_status === "planned";
   const scheduledDay = calendarDayKey(lesson?.starts_at);
   const canRecordAttendance = !!scheduledDay && scheduledDay <= today;
@@ -6862,10 +6873,17 @@ function StudentLessonCreditSheet({ sheet, teachers, model, onClose, onSave }) {
 
   function submit() {
     if (disabled || (kind !== "result" && assignDisabled)) return;
-    if (kind === "grant") {
-      const count = Number(quantity);
+    if (kind === "grant" || editing) {
       if (!Number.isInteger(count) || count < 1 || count > 2147483647) return setValidationError("Geçerli bir ders adedi yazın.");
+      if (editing && count > grant.quantity) return setValidationError("Toplam ders adedini yalnızca azaltabilirsiniz.");
+      if (count < reserved) return setValidationError("Kullanılmış ve planlanmış dersler için toplam en az " + reserved + " olmalı.");
       if (!datePickerParts(expiry) || expiry < today) return setValidationError("Bugün veya sonrası için bir son kullanım tarihi seçin.");
+      if (expiry < earliestExpiry) return setValidationError("Son kullanım tarihi " + lessonCreditDayLabel(earliestExpiry) + " gününden önce olamaz.");
+      if (editing) {
+        if (count === grant.quantity && expiry === grant.expires_on) return setValidationError("Ders adedini veya son kullanım tarihini değiştirin.");
+        onSave(kind, { student_id:student.id, grant_id:grant.id, expected_revision:grant.revision, quantity:count, expires_on:expiry });
+        return;
+      }
       onSave(kind, { student_id:student.id, quantity:count, expires_on:expiry });
       return;
     }
@@ -6883,14 +6901,25 @@ function StudentLessonCreditSheet({ sheet, teachers, model, onClose, onSave }) {
   }
 
   const change = setter => event => { setter(event.target.value); setValidationError(""); };
-  const title = { grant:"Ders Hakkı Tanımla", plan:"Ders Planla", result:"Ders Hakkı İşlemi" }[kind];
-  const saveLabel = { grant:"Hakkı Kaydet", plan:"Randevuyu Kaydet", result:"Sonucu Kaydet" }[kind];
+  const title = { grant:"Ders Hakkı Tanımla", edit:"Ders Hakkını Düzenle", plan:"Ders Planla", result:"Ders Hakkı İşlemi" }[kind];
+  const saveLabel = { grant:"Hakkı Kaydet", edit:"Değişiklikleri Kaydet", plan:"Randevuyu Kaydet", result:"Sonucu Kaydet" }[kind];
   return <Sheet title={title} subtitle={student.name} onClose={close}>
-    {kind === "grant" ? <>
-      <label htmlFor={id+"-quantity"} style={LBL}>Ders adedi</label>
-      <input id={id+"-quantity"} style={INP} type="number" inputMode="numeric" min={1} max={2147483647} step={1} value={quantity} onChange={change(setQuantity)} disabled={assignDisabled} />
+    {kind === "grant" || editing ? <>
+      {editing ? <div style={{ marginBottom:14, padding:12, borderRadius:12, background:"#faf5ff", color:"#5a5264", fontSize:13, lineHeight:1.55 }}>
+        <strong style={{ color:"#312e41" }}>Mevcut hak · {grant.quantity} ders · {lessonCreditDayLabel(grant.expires_on)}</strong>
+        <div>{grant.used} kullanıldı · {grant.planned} planlandı</div>
+        {reserved > 0 ? <div>Toplam en az {reserved} ders olmalı.</div> : null}
+        {earliestExpiry > today ? <div>Son randevu {lessonCreditDayLabel(earliestExpiry)} tarihinde.</div> : null}
+      </div> : null}
+      <label htmlFor={id+"-quantity"} style={LBL}>{editing ? "Toplam ders adedi" : "Ders adedi"}</label>
+      <input id={id+"-quantity"} style={INP} type="number" inputMode="numeric" min={Math.max(1,reserved)} max={editing ? grant.quantity : 2147483647} step={1} value={quantity} onChange={change(setQuantity)} disabled={assignDisabled} />
       <label htmlFor={id+"-expiry"} style={LBL}>Son kullanım tarihi</label>
-      <DatePickerField id={id+"-expiry"} dateLabel="Son kullanım tarihi" style={INP} value={expiry} min={today} onChange={change(setExpiry)} disabled={assignDisabled} />
+      <DatePickerField id={id+"-expiry"} dateLabel="Son kullanım tarihi" style={INP} value={expiry} min={earliestExpiry} onChange={change(setExpiry)} disabled={assignDisabled} />
+      {editing && !staleEdit && Number.isInteger(count) && count >= Math.max(1,reserved) && count <= grant.quantity && datePickerParts(expiry) && expiry >= earliestExpiry
+        ? <div aria-live="polite" style={{ marginTop:6, color:"#5b21b6", fontSize:13, lineHeight:1.5 }}>
+          {remaining ? `Kaydedince ${remaining} ders daha planlayabilirsiniz.` : "Yeni randevu için hak kalmayacak."}
+          {count < grant.quantity ? <div style={{ color:"#5a5264" }}>Azalttığınız adedi bu ekrandan tekrar artıramazsınız.</div> : null}
+        </div> : null}
     </> : null}
     {kind === "plan" ? <>
       <p style={{ margin:0, fontSize:13, color:"#5a5264" }}>Son kullanım {lessonCreditDayLabel(grant?.expires_on)}</p>
@@ -13494,6 +13523,12 @@ function lessonCreditErrorText(error) {
   const code = String(error?.message || "");
   if (error?.code === "PGRST202") return "Ders Hakkı için v320 Supabase kurulumu gerekli.";
   if (error?.code === "42501" || code.includes("AUTHORIZED")) return "Bu öğrenci için Ders Hakkı işlemi yapma yetkiniz doğrulanamadı.";
+  if (code === "LESSON_CREDIT_STALE_GRANT") return "Bu hak başka bir işlemle değişti. Formu kapatıp güncel kaydı yeniden açın.";
+  if (code === "LESSON_CREDIT_EDIT_DISABLED") return "Ders hakkı düzenleme şu anda kapalı.";
+  if (code === "LESSON_CREDIT_QUANTITY_INCREASE") return "Toplam ders adedini yalnızca azaltabilirsiniz.";
+  if (code === "LESSON_CREDIT_QUANTITY_RESERVED") return "Toplam, kullanılmış ve planlanmış derslerin altına inemez.";
+  if (code === "LESSON_CREDIT_EXPIRY_RESERVED") return "Son kullanım tarihi bu hakla planlanan son dersten önce olamaz.";
+  if (code === "LESSON_CREDIT_NO_CHANGE") return "Ders adedini veya son kullanım tarihini değiştirin.";
   if (/CAPACITY|NO_AVAILABLE|EXHAUST|INSUFFICIENT|BALANCE|UNAVAILABLE/.test(code)) return "Bu haktan kullanılabilir ders kalmadı. Bakiyeyi yenileyin.";
   if (code === "LESSON_CREDIT_RESULT_TOO_EARLY") return "Yapıldı veya Gelmedi sonucu ders günü kaydedilebilir.";
   if (/EXPIR|START|DATE/.test(code)) return "Ders tarihi veya son kullanım tarihi geçerli değil.";
@@ -13506,6 +13541,17 @@ function lessonCreditReceiptMatches(receipt, request) {
   if (!receipt || receipt.operation_id !== request.operationId || receipt.branch_id !== request.branchId
     || receipt.student_id !== request.input.student_id || receipt.action !== request.action) return false;
   const { grant, lesson } = receipt;
+  if (request.action === "edit") {
+    const before = receipt.previous_grant;
+    return lesson === null && !!grant?.id && grant.id === request.input.grant_id
+      && grant.student_id === request.input.student_id && grant.branch_id === request.branchId
+      && before?.id === grant.id && before.branch_id === grant.branch_id && before.student_id === grant.student_id
+      && Number.isSafeInteger(before.revision) && before.revision === request.input.expected_revision && grant.revision === before.revision + 1
+      && grant.quantity === request.input.quantity && grant.expires_on === request.input.expires_on
+      && before.quantity >= grant.quantity && (before.quantity !== grant.quantity || before.expires_on !== grant.expires_on)
+      && grant.used === before.used && grant.planned === before.planned
+      && grant.available === grant.quantity - grant.used - grant.planned && grant.available >= 0;
+  }
   if (request.action === "grant") {
     return !!grant?.id && grant.student_id === request.input.student_id && grant.branch_id === request.branchId
       && grant.quantity === request.input.quantity && grant.expires_on === request.input.expires_on;
@@ -13551,7 +13597,7 @@ function useStudentLessonCredits({ scope, student, students, lessons, onLessonSa
         const stored = JSON.parse(sessionStorage.getItem(storageKey) || "null");
         if (stored && stored.storageKey === storageKey && stored.branchId === scope.branchId
           && stored.actorUserId === scope.actorUserId && stored.operationId && stored.input?.student_id
-          && ["grant","plan","result"].includes(stored.action)) prior = stored;
+          && ["grant","plan","result","edit"].includes(stored.action)) prior = stored;
       } catch {
         // A new write also verifies that its operation id can be stored.
       }
@@ -13588,7 +13634,7 @@ function useStudentLessonCredits({ scope, student, students, lessons, onLessonSa
     if (!scope.ready || target?.branch_id !== scope.branchId || busy || issue || pendingRef.current) return;
     if (kind !== "result" && (target.frozen || isStudentLeft(target) || isStudentDeleted(target))) return;
     setWriteError(null);
-    setSelection({ kind,student:target,scopeKey:scope.key,...(kind === "plan" ? { grant:record } : kind === "result" ? { lesson:record } : {}) });
+    setSelection({ kind,student:target,scopeKey:scope.key,...(kind === "plan" || kind === "edit" ? { grant:record } : kind === "result" ? { lesson:record } : {}) });
   };
   const openResult = (target,lesson) => {
     if (isLessonCreditLesson(lesson) && lesson.lesson_status === "planned" && lesson.student_id === target?.id) open("result",target,lesson);
@@ -13613,7 +13659,7 @@ function useStudentLessonCredits({ scope, student, students, lessons, onLessonSa
     const activeStudent = latest.current.student;
     if (activeStudent?.id === receipt.student_id) void load(activeStudent);
     const target = latest.current.students.find(item=>item.id === receipt.student_id && item.branch_id === request.branchId);
-    if (target && request.action !== "result") setMessage({ kind:request.action,student:target,grant:receipt.grant,lesson:receipt.lesson,scopeKey:key });
+    if (target && (request.action === "grant" || request.action === "plan")) setMessage({ kind:request.action,student:target,grant:receipt.grant,lesson:receipt.lesson,scopeKey:key });
     latest.current.onSaved?.(request.action);
     return true;
   };
@@ -13669,6 +13715,9 @@ function useStudentLessonCredits({ scope, student, students, lessons, onLessonSa
   const save = (action,input) => {
     if (!scope.ready || !storageKey || writing.current || pendingRef.current || !sheet || sheet.kind !== action
       || sheet.student.id !== input?.student_id || sheet.student.branch_id !== scope.branchId) return false;
+    if (action === "edit" && (student?.id !== input.student_id || sheet.grant.id !== input.grant_id
+      || sheet.grant.revision !== input.expected_revision || sheet.grant.branch_id !== scope.branchId
+      || sheet.grant.student_id !== input.student_id)) return false;
     const request = { storageKey,branchId:scope.branchId,actorUserId:scope.actorUserId,operationId:crypto.randomUUID(),action,input };
     try {
       if (sessionStorage.getItem(storageKey)) {
@@ -13718,6 +13767,7 @@ function useStudentLessonCredits({ scope, student, students, lessons, onLessonSa
       canAssign:!!student && !student.frozen && !isStudentLeft(student) && !isStudentDeleted(student),
       lessons:student ? lessons.filter(lesson=>lesson.student_id === student.id && lesson.branch_id === scope.branchId) : [],
       onLoad:()=>load(),onGrant:()=>open("grant",student),onPlan:grant=>open("plan",student,grant),onResult:lesson=>openResult(student,lesson),onRetry:retry,
+      onEdit:grant=>open("edit",student,grant),
     },
     sheet,prompt,openResult,openReminder,save,closeSheet,closePrompt,verifyMessage,retry,
     pending:!!issue,busy,error,
@@ -14347,7 +14397,7 @@ export default function App() {
       return current.record_version > lesson.record_version ? previous : previous.map(row=>row.id === lesson.id ? lesson : row);
     }),
     runWrite:task=>runBranchScopedWrite(task),
-    onSaved:action=>pop(action === "grant" ? "Ders hakkı kaydedildi" : action === "plan" ? "Ders randevusu kaydedildi" : "Ders sonucu kaydedildi"),
+    onSaved:action=>pop(action === "grant" ? "Ders hakkı kaydedildi" : action === "edit" ? "Ders hakkı güncellendi" : action === "plan" ? "Ders randevusu kaydedildi" : "Ders sonucu kaydedildi"),
   });
   const openCalendarSingleLesson = lesson => {
     if (!isLessonCreditLesson(lesson)) {
